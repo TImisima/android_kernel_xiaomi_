@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * P2 (PSYCHE_STAGE >= 2): Mainline IR SPI Blaster (ir-spi-led), Mainline NXP NCI NFC
+ * (nxp,nxp-nci-i2c), and Awinic AW8697 X-axis LRA Haptics.
+ * (ST FTS SPI4 touch lives in the stage-0 base.)
+ * GPIOs to open in &tlmm gpio-reserved-ranges: 4, 5, 83, 110, 111 (NFC I2C1), 60, 61, 129, 130 (haptics).
+ * Keep gpi_dma1 disabled (GENI FIFO/SE-DMA mode via /delete-property/ dmas).
+ */
+
+/* QUPv3 wrapper 1 for AW8697 haptics (i2c11@5a FIFO mode; gpi_dma1 stays disabled) */
+#if defined(PSYCHE_AW8697_HAPTICS) || PSYCHE_STAGE >= 6
+&qupv3_id_1 { status = "okay"; };
+#endif
+
+/ {
+	irda_regulator: irda-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "irda_regulator";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+	};
+};
+
+&tlmm {
+	nfc_default: nfc-default-state {
+		irq-pins {
+			pins = "gpio111";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		ctrl-pins {
+			pins = "gpio83", "gpio110";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	aw8697_int_default: aw8697-int-default-state {
+		pins = "gpio129";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	aw8697_rst_default: aw8697-rst-default-state {
+		pins = "gpio130";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+/* Mainline IR Blaster on QUP SE2 SPI (/dev/lirc0 via CONFIG_IR_SPI; GPIO 115-118 qup2) */
+&spi2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_spi2_data_clk &qup_spi2_cs>;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+
+	ir-led@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+		spi-max-frequency = <19200000>;
+		power-supply = <&irda_regulator>;
+	};
+};
+
+/* Mainline NXP NCI NFC on QUP SE1 I2C (i2c@984000) */
+&i2c1 {
+	clock-frequency = <400000>;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <111 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&tlmm 83 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_default>;
+	};
+};
+
+#if defined(PSYCHE_AW8697_HAPTICS) || PSYCHE_STAGE >= 6
+/* Awinic AW8697 X-axis LRA Haptics on QUP SE11 I2C (i2c@a8c000) */
+&i2c11 {
+	clock-frequency = <400000>;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+
+	haptics@5a {
+		compatible = "awinic,aw8697_haptic";
+		reg = <0x5a>;
+		reset-gpio = <&tlmm 130 GPIO_ACTIVE_HIGH>;
+		irq-gpio = <&tlmm 129 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aw8697_rst_default &aw8697_int_default>;
+		vib_mode = <0>;
+		vib_f0_pre = <1700>;
+		vib_f0_cali_percen = <9>;
+		vib_cont_drv_lev = <38>;
+		vib_cont_drv_lvl_ov = <50>;
+		vib_cont_td = <0x009a>;
+		vib_cont_zc_thr = <0x0ff1>;
+		vib_cont_num_brk = <3>;
+		vib_f0_coeff = <260>;
+		vib_f0_trace_parameter = <0x05 0x03 0x02 0x0f>;
+		vib_bemf_config = <0x10 0x08 0x03 0xf8>;
+		vib_sw_brake = <0x2c>;
+		vib_tset = <0x12>;
+		vib_r_spare = <0x68>;
+		vib_bstdbg = <0x30 0xeb 0xd4 0 0 0>;
+		vib_effect_id_boundary = <10>;
+		vib_effect_max = <193>;
+		vib_bst_vol_default = <0x0c>;
+		vib_bst_vol_ram = <0x10>;
+		vib_bst_vol_rtp = <0x10>;
+	};
+};
+#endif

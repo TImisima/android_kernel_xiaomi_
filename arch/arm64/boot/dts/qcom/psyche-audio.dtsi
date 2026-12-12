@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * P5: Mainline QDSP6 Audio Stack for Xiaomi 12X (psyche)
+ *   - Dual Cirrus Logic CS35L41 smart amps on QUP SE3 I2C (@40 bottom/right SPK, @42 top/earpiece RCV)
+ *     in Geni FIFO mode (/delete-property/ dmas; I2C3 GPIOs 119-120)
+ *     connected over LPASS Tertiary MI2S (SCK=133, DIN/data0=134, WS=135, DOUT/data1=137 -> sd-lines=<1>)
+ *   - Qualcomm WCD9380 audio codec over SoundWire (swr1/swr2) + LPASS rx/tx/va macros (reset GPIO 32)
+ *   - Upstream qcom,sm8250-sndcard machine driver (paired with mainline tinyhal XML Audio HAL)
+ * Stage: PSYCHE_STAGE >= 5.
+ * Open in &tlmm gpio-reserved-ranges: 15, 32, 113, 114, 119, 120, 133, 134, 135, 137.
+ */
+
+/ {
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+	};
+
+#ifndef PSYCHE_FULL_PMIC_THERMAL
+	vreg_bob: vreg-bob-fixed-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_bob_fixed";
+		regulator-min-microvolt = <3350000>;
+		regulator-max-microvolt = <3350000>;
+		regulator-always-on;
+	};
+#endif
+
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9380-codec";
+
+		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wcd_reset_default>;
+
+		vdd-buck-supply = <&vreg_s4a>;
+		vdd-rxtx-supply = <&vreg_s4a>;
+		vdd-io-supply = <&vreg_s4a>;
+		vdd-mic-bias-supply = <&vreg_bob>;
+
+		qcom,micbias1-microvolt = <2750000>;
+		qcom,micbias2-microvolt = <2750000>;
+		qcom,micbias3-microvolt = <2750000>;
+		qcom,micbias4-microvolt = <2750000>;
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		#sound-dai-cells = <1>;
+	};
+};
+
+/* Pin shared 1.8V S4A rail so audio deferred/probe cycles never gate UFS/codec IO */
+&vreg_s4a {
+	regulator-always-on;
+};
+
+&tlmm {
+	wcd_reset_default: wcd-reset-default-state {
+		pins = "gpio32";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+	};
+
+	cs35l41_spk_int: cs35l41-spk-int-state {
+		pins = "gpio113";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	cs35l41_rcv_int: cs35l41-rcv-int-state {
+		pins = "gpio15";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	cs35l41_reset_default: cs35l41-reset-default-state {
+		pins = "gpio114";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	/*
+	 * Stock psyche 4.19 Tertiary TDM/MI2S pinout:
+	 *   gpio133 = mi2s2_sck   (tert_tdm_clk)
+	 *   gpio134 = mi2s2_data0 (tert_tdm_din, CS35L41 SDOUT -> SoC RX)
+	 *   gpio135 = mi2s2_ws    (tert_tdm_ws)
+	 *   gpio137 = mi2s2_data1 (tert_tdm_dout, SoC TX -> CS35L41 SDIN)
+	 */
+	psyche_tert_mi2s_active: psyche-tert-mi2s-active-state {
+		sck-pins {
+			pins = "gpio133";
+			function = "mi2s2_sck";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		din-pins {
+			pins = "gpio134";
+			function = "mi2s2_data0";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		ws-pins {
+			pins = "gpio135";
+			function = "mi2s2_ws";
+			drive-strength = <8>;
+			bias-disable;
+		};
+
+		dout-pins {
+			pins = "gpio137";
+			function = "mi2s2_data1";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
+};
+
+/* Dual Cirrus Logic CS35L41 stereo smart amps on QUP SE3 I2C (i2c@98c000, Geni FIFO mode) */
+&i2c3 {
+	clock-frequency = <400000>;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+
+	cs35l41_spk: speaker-amp@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <113 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&vreg_s4a>;
+		VP-supply = <&vph_pwr>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_spk_int &cs35l41_reset_default>;
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <1>;
+		cirrus,right-channel-amp;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		sound-name-prefix = "SPK";
+		#sound-dai-cells = <1>;
+	};
+
+	cs35l41_rcv: speaker-amp@42 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x42>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <15 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
+		VA-supply = <&vreg_s4a>;
+		VP-supply = <&vph_pwr>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cs35l41_rcv_int>;
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <1>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+		sound-name-prefix = "RCV";
+		#sound-dai-cells = <1>;
+	};
+};
+
+&rxmacro { status = "okay"; };
+&txmacro { status = "okay"; };
+&vamacro { status = "okay"; };
+
+&swr1 {
+	status = "okay";
+
+	wcd_rx: wcd9380-rx@0,4 {
+		compatible = "sdw20217010d00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	wcd_tx: wcd9380-tx@0,3 {
+		compatible = "sdw20217010d00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <2 3 4 5>;
+	};
+};
+
+&q6afedai {
+	dai@20 {
+		reg = <TERTIARY_MI2S_RX>;
+		qcom,sd-lines = <1>;
+	};
+
+	dai@110 { reg = <VA_CODEC_DMA_TX_0>; };
+	dai@113 { reg = <RX_CODEC_DMA_RX_0>; };
+	dai@120 { reg = <TX_CODEC_DMA_TX_3>; };
+};
+
+&q6asmdai {
+	dai@0 { reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>; };
+	dai@1 { reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>; };
+	dai@2 { reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>; };
+};
+
+&sound {
+	compatible = "qcom,sm8250-sndcard";
+	pinctrl-names = "default";
+	pinctrl-0 = <&psyche_tert_mi2s_active>;
+	model = "Xiaomi-12X-psyche-CS35L41-WCD9380";
+	audio-routing =
+		"IN1_HPHL", "HPHL_OUT",
+		"IN2_HPHR", "HPHR_OUT",
+		"AMIC1", "MIC BIAS1",
+		"AMIC2", "MIC BIAS2",
+		"AMIC3", "MIC BIAS3",
+		"AMIC4", "MIC BIAS3",
+		"AMIC5", "MIC BIAS4",
+		"TX SWR_ADC0", "ADC1_OUTPUT",
+		"TX SWR_ADC1", "ADC2_OUTPUT",
+		"TX SWR_ADC2", "ADC3_OUTPUT",
+		"TX SWR_ADC3", "ADC4_OUTPUT";
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>; };
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>; };
+	};
+
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>; };
+	};
+
+	speaker-dai-link {
+		link-name = "Tertiary MI2S Playback";
+		cpu { sound-dai = <&q6afedai TERTIARY_MI2S_RX>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&cs35l41_spk 0>, <&cs35l41_rcv 0>; };
+	};
+
+	wcd-playback-dai-link {
+		link-name = "WCD Playback";
+		cpu { sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>; };
+	};
+
+	wcd-capture-dai-link {
+		link-name = "WCD Capture";
+		cpu { sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>; };
+	};
+
+	va-dai-link {
+		link-name = "VA Capture";
+		cpu { sound-dai = <&q6afedai VA_CODEC_DMA_TX_0>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&vamacro 0>; };
+	};
+};

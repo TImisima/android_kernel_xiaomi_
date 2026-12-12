@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Xiaomi 12X (psyche / SM8250-AC) — Linux 6.18 Mainline-First Board Device Tree.
+ *
+ * Staged bring-up (PSYCHE_STAGE, passed by build-coloros-618.sh via cpp -D):
+ *   0 = Round 2a base: node-for-node equivalent of the proven 6.18 desktop DTB
+ *       (rebuild-psyche-dpu-splash-first-frame-panel-stock-retire-touch-blend-te-height
+ *       -kgsl-stock-abi.img, SHA-256 59d1fb41...): UFS+ICE, USB 2.0 peripheral, L3A DSC
+ *       60 Hz panel, ST FTS SPI4 touch, A650 GPU/GMU, QSEECOM, ramoops, PON reboot modes.
+ *       Only additions vs. that DTB: PON mode-recovery and the SM8250-AC 3.1872 GHz OPP.
+ *   1 = + P1 PMIC/thermal/battery (pm8150b/pm8150l, ADC/TM5, bq27z561, full RPMh tree)
+ *   2 = + P2 peripherals (IR SPI2, NFC I2C1, AW8697 haptics I2C11)
+ *   3 = + P3 remoteproc ADSP/CDSP/SLPI + Venus/Iris
+ *   4 = + P4 QCA6390 Wi-Fi (PCIe0) / Bluetooth (UART6)
+ *   5 = + P5 QDSP6 audio
+ *   6 = + P6 SDX55M modem (PCIe2) + Goodix FOD
+ * PM8150B Type-C/OTG is additionally gated by PSYCHE_USB_TYPEC (stage >= 1 only).
+ *
+ * Every stage above 0 must also open its GPIOs in &tlmm gpio-reserved-ranges.
+ */
+/dts-v1/;
+
+#ifndef PSYCHE_STAGE
+#define PSYCHE_STAGE 0
+#endif
+
+#include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/interconnect/qcom,sm8250.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
+#include <dt-bindings/usb/pd.h>
+
+#include "sm8250.dtsi"
+#include "pm8150.dtsi"
+#if defined(PSYCHE_USB_TYPEC) || defined(PSYCHE_FULL_PMIC_THERMAL)
+#include "pm8150b.dtsi"
+#include "pm8150l.dtsi"
+#endif
+
+/delete-node/ &xbl_aop_mem;
+/delete-node/ &adsp_mem;
+/delete-node/ &cdsp_mem;
+/delete-node/ &slpi_mem;
+/delete-node/ &spss_mem;
+/delete-node/ &cdsp_secure_heap;
+/delete-node/ &camss;
+
+/ {
+	model = "Xiaomi 12X";
+	compatible = "xiaomi,psyche", "qcom,sm8250";
+	chassis-type = "handset";
+	qcom,msm-id = <QCOM_ID_SM8250 0x20001>;
+	qcom,board-id = <0x30 0>;
+
+	aliases {
+		serial0 = &uart6;
+	};
+
+	reserved-memory {
+		qseecom_cma: qseecom_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0 0 0 0xffffffff>;
+			reusable;
+			alignment = <0 0x400000>;
+			size = <0 0x1400000>;
+		};
+
+		qseecom_ta_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0 0 0 0xffffffff>;
+			reusable;
+			alignment = <0 0x400000>;
+			size = <0 0x1000000>;
+		};
+
+		xbl_aop_mem: memory@80600000 {
+			reg = <0 0x80600000 0 0x260000>;
+			no-map;
+		};
+
+		memory@80880000 {
+			reg = <0 0x80880000 0 0x14000>;
+			no-map;
+		};
+
+		cdsp_mem: memory@87800000 {
+			reg = <0 0x87800000 0 0x1400000>;
+			no-map;
+		};
+
+		slpi_mem: memory@88c00000 {
+			reg = <0 0x88c00000 0 0x2f00000>;
+			no-map;
+		};
+
+		adsp_mem: audio@8bb00000 {
+			reg = <0 0x8bb00000 0 0x2500000>;
+			no-map;
+		};
+
+		spss_mem: memory@8e000000 {
+			reg = <0 0x8e000000 0 0x100000>;
+			no-map;
+		};
+
+		cdsp_secure_heap: memory@8e100000 {
+			reg = <0 0x8e100000 0 0x4600000>;
+			no-map;
+		};
+
+		psyche_splash: memory@9c000000 {
+			reg = <0 0x9c000000 0 0x2300000>;
+			no-map;
+			iommu-addresses = <&mdss 0 0x9c000000 0 0x2300000>;
+		};
+
+		memory@9e300000 {
+			reg = <0 0x9e300000 0 0x100000>;
+			no-map;
+		};
+
+		/* Same 4 MiB layout as the proven 6.18 baseline and 4.19 ramoops_memreserve=4M */
+		ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0 0xb0000000 0 0x400000>;
+			console-size = <0x200000>;
+			pmsg-size = <0x200000>;
+		};
+
+		memory@b0400000 {
+			reg = <0 0xb0400000 0 0x1000000>;
+			no-map;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-0 = <&vol_up_n>;
+		pinctrl-names = "default";
+
+		key-vol-up {
+			label = "volume_up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <15>;
+			linux,can-disable;
+			wakeup-source;
+		};
+	};
+
+	xiaomi-touch {
+		compatible = "xiaomi-touch";
+		touch,name = "xiaomi-touch";
+	};
+};
+
+&removed_mem {
+	reg = <0 0x80b00000 0 0x5700000>;
+};
+
+/*
+ * Disable TZ-owned crypto/BAM/RNG nodes that have no HLOS driver enabled.
+ * Leaving crypto status="okay" prevents fw_devlink sync_state() on qnoc-sm8250
+ * (163d000/1700000.interconnect), pinning all 11 SoC interconnects and LPDDR5
+ * at INT_MAX. Leaving &rng status="okay" prevents fw_devlink sync_state() on
+ * gcc-sm8250 (100000.clock-controller), pinning boot clock/GDSC votes
+ * (usb30_prim_gdsc, ufs_phy_gdsc, ufs_card_gdsc, gpll0, etc.) permanently on.
+ * Patch 0042 marks the 4 hlos1_vote_mmnoc_mmu_tbu_*_gdsc domains ALWAYS_ON so
+ * gcc sync_state() cannot power down MMNOC SMMU TBUs used by DPU/display.
+ */
+&cryptobam {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};
+
+&rng {
+	status = "disabled";
+};
+
+/* Security: QSEECOM TA region matching psyche 4.19 layout */
+&soc {
+	qseecom@82400000 {
+		compatible = "qcom,qseecom";
+		reg = <0 0x82400000 0 0x03a00000>;
+		reg-names = "secapp-region";
+		memory-region = <&qseecom_cma>;
+		qcom,hlos-num-ce-hw-instances = <1>;
+		qcom,hlos-ce-hw-instance = <0>;
+		qcom,qsee-ce-hw-instance = <0>;
+		qcom,no-clock-support;
+		qcom,appsbl-qseecom-support;
+		qcom,commonlib64-loaded-by-uefi;
+		qcom,qsee-reentrancy-support = <2>;
+	};
+
+	psyche_refgen: regulator@88e7000 {
+		compatible = "qcom,sm8250-refgen-regulator";
+		reg = <0 0x088e7000 0 0x84>;
+		regulator-name = "refgen";
+	};
+};
+
+/* SM8250-AC (Snapdragon 870) 3.1872 GHz prime-core LUT entry + DDR/L3 bandwidth vote */
+&cpu7_opp_table {
+	cpu7_opp21: opp-3187200000 {
+		opp-hz = /bits/ 64 <3187200000>;
+		opp-peak-kBps = <8368000 51609600>;
+	};
+};
+
+/*
+ * RPMh regulators: exactly the rails and constraints of the proven 6.18 desktop DTB.
+ * P1 (psyche-pmic-thermal-battery.dtsi) adds parent supplies, names/modes and extra rails.
+ */
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8150-rpmh-regulators";
+		qcom,pmic-id = "a";
+
+		vreg_l2a: ldo2 {
+			regulator-min-microvolt = <3072000>;
+			regulator-max-microvolt = <3072000>;
+		};
+
+		vreg_l5a: ldo5 {
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <880000>;
+		};
+
+		vreg_l12a: ldo12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_l14a_panel: ldo14 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		vreg_s4a: smps4 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l6a: ldo6 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l9a: ldo9 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l17a: ldo17 {
+			regulator-min-microvolt = <2496000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l7a_touch: ldo7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+#if PSYCHE_STAGE >= 6 && !defined(PSYCHE_FULL_PMIC_THERMAL)
+		/* Goodix optical FOD 3.2V supply (pmic5_pldo 8mV steps: 1504+212*8=3200mV, 1504+213*8=3208mV) */
+		vreg_l13a_fod: ldo13 {
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3208000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+#endif
+	};
+
+	regulators-1 {
+		compatible = "qcom,pm8150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vreg_l2c_panel: ldo2 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+		};
+
+		vreg_l11c_panel: ldo11 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		vreg_l10c_touch: ldo10 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3312000>;
+		};
+	};
+};
+
+/*
+ * TLMM: proven psyche reservation.
+ * Stage 0 open GPIOs: 8-11 (SPI4 touch), 12 (panel reset), 33/39 (touch reset/irq), 66 (panel TE).
+ * Stage 1 additionally opens only HLOS-proven GPIO 44-45 (QUP SE15 I2C for bq27z561@55).
+ * Everything else (including TZ FOD SPI GPIOs 40-43) stays TZ-reserved.
+ */
+&tlmm {
+#if PSYCHE_STAGE >= 6 && defined(PSYCHE_FOD_ONLY) && !defined(PSYCHE_SKIP_PERIPHERALS)
+	/* Stage 5 + Stage 6B FOD-only (opens Goodix FOD 23-24 + AW8697 I2C11/IRQ/RST 60-61,129-130; TZ 40-43 reserved) */
+	gpio-reserved-ranges = <0 4>, <6 2>, <13 2>, <22 1>, <25 7>, <34 5>, <40 4>, <46 14>, <62 4>, <67 12>, <82 1>, <84 26>, <112 1>, <121 8>, <131 2>, <136 1>, <138 43>;
+#elif PSYCHE_STAGE >= 6 && !defined(PSYCHE_SKIP_PERIPHERALS)
+	/* Stage 5 + Stage 6B full + Phase 5 Camera + Dual LN8000 (I2C13 36-37, Master IRQ 68); TZ 40-43 reserved */
+	gpio-reserved-ranges = <0 1>, <2 1>, <6 2>, <13 2>, <25 7>, <34 2>, <38 1>, <40 4>, <46 2>, <51 5>, <58 2>, <63 3>, <67 1>, <69 8>, <88 4>, <98 3>, <112 1>, <121 8>, <131 2>, <136 1>, <138 15>, <155 26>;
+#elif PSYCHE_STAGE >= 5 && !defined(PSYCHE_SKIP_PERIPHERALS)
+	/* Stage 1b..4 + Stage 5 audio (RCV_INT 15, WCD_RST 32, SPK_INT/RST 113-114, I2C3 119-120, TERT_MI2S 133-135,137; TZ 40-43 reserved) */
+	gpio-reserved-ranges = <0 4>, <6 2>, <13 2>, <22 10>, <34 5>, <40 4>, <46 20>, <67 12>, <82 1>, <84 26>, <112 1>, <121 12>, <136 1>, <138 43>;
+#elif PSYCHE_STAGE >= 4 && !defined(PSYCHE_SKIP_PERIPHERALS)
+	/* Stage 1b + Stage 2 (IR 115-118, NFC 4-5,83,110-111) + Stage 4 (UART6 16-19, WLAN/BT 20-21, PCIe0 79-81) */
+	gpio-reserved-ranges = <0 4>, <6 2>, <13 3>, <22 11>, <34 5>, <40 4>, <46 20>, <67 12>, <82 1>, <84 26>, <112 3>, <119 62>;
+#elif PSYCHE_STAGE >= 4 && defined(PSYCHE_SKIP_PERIPHERALS)
+	/* Stage 1b + Stage 4 wireless: additionally opens UART6 (16-19), WLAN/BT EN (20-21), PCIe0 (79-81) */
+	gpio-reserved-ranges = <0 8>, <13 3>, <22 11>, <34 5>, <40 4>, <46 20>, <67 12>, <82 99>;
+#elif PSYCHE_STAGE >= 1
+	gpio-reserved-ranges = <0 8>, <13 20>, <34 5>, <40 4>, <46 20>, <67 114>;
+#else
+	gpio-reserved-ranges = <0 8>, <13 20>, <34 5>, <40 26>, <67 114>;
+#endif
+
+	psyche_panel_te: panel-te-state {
+		pins = "gpio66";
+		function = "mdp_vsync";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+
+	touch_spi_active: touch-spi-active-state {
+		pins = "gpio8", "gpio9", "gpio10", "gpio11";
+		function = "qup4";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	touch_spi_sleep: touch-spi-sleep-state {
+		data-pins {
+			pins = "gpio8", "gpio9", "gpio10";
+			function = "gpio";
+			drive-strength = <6>;
+			bias-disable;
+		};
+
+		cs-pins {
+			pins = "gpio11";
+			function = "gpio";
+			drive-strength = <6>;
+			bias-pull-up;
+		};
+	};
+
+	touch_active: touch-active-state {
+		pins = "gpio33", "gpio39";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	touch_suspend: touch-suspend-state {
+		pins = "gpio33", "gpio39";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+/* QUPv3 wrapper 0 + GPI DMA 0 for SPI4 touch (geniqup@9c0000 / dma-controller@900000) */
+&qupv3_id_0 { status = "okay"; };
+&gpi_dma0 {
+	qcom,gpi-ee-offset = <0x1000>;
+	status = "okay";
+};
+
+/* ST FTS V521 SPI4 touchscreen (stock L3A parameters) */
+&spi4 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&touch_spi_active>;
+	pinctrl-1 = <&touch_spi_sleep>;
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "st,spi";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <39 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "pmx_ts_active", "pmx_ts_suspend";
+		pinctrl-0 = <&touch_active>;
+		pinctrl-1 = <&touch_suspend>;
+		vdd-supply = <&vreg_l7a_touch>;
+		avdd-supply = <&vreg_l10c_touch>;
+		fts,bus-reg-name = "vdd";
+		fts,pwr-reg-name = "avdd";
+		fts,reset-gpio = <&tlmm 33 GPIO_ACTIVE_HIGH>;
+		fts,reset-gpio-enable;
+		fts,irq-gpio = <&tlmm 39 GPIO_ACTIVE_LOW>;
+		fts,irq-flags = <0x2008>;
+		fts,x-max = <10800>;
+		fts,y-max = <24000>;
+		fts,fod-lx = <4330>;
+		fts,fod-ly = <20560>;
+		fts,fod-x-size = <2140>;
+		fts,fod-y-size = <2140>;
+		fts,support-fod;
+		fts,support-super-resolution = <1>;
+		fts,default-fw-name = "st_fts_l3a.ftb";
+		fts,htp-fw-name = "st_fts_l3a_htp.ftb";
+		fts,config-array-size = <1>;
+		fts,touch-follow-performance-def = <3>;
+		fts,touch-tap-sensitivity-def = <4>;
+		fts,touch-aim-sensitivity-def = <3>;
+		fts,touch-tap-stability-def = <3>;
+		fts,cornerfilter-area-step1 = <100>;
+		fts,cornerfilter-area-step2 = <170>;
+		fts,cornerfilter-area-step3 = <250>;
+		fts,touch-expert-array = <0x06 0x0f 0x01 0x78 0x06 0x0f 0x02 0x0f 0x01 0x78 0x05 0x0f
+					  0x04 0x0f 0x01 0x78 0x03 0x0f>;
+		fts,touch-tap-stability = <0x08 0x0c 0x0f 0x12 0x19>;
+		fts,touch-aim-sensitivity = <0x0a 0x08 0x06 0x05 0x03>;
+		fts,touch-tap-sensitivity = <0xa0 0x96 0x8c 0x78 0x64>;
+		fts,touch-follow-performance = <0x0a 0x0f 0x01 0x08 0x0f 0x01 0x06 0x0f 0x01
+						0x04 0x0f 0x01 0x02 0x0f 0x01>;
+		fts,touch-cornerzone-filter-hor2 = <0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+						    0x00 0x01 0x38d 0x00 0x437 0xaa 0x00 0x00
+						    0x00 0x02 0x00 0x00 0x00 0x00 0x00 0x00
+						    0x00 0x03 0x38d 0x8b5 0x437 0x95f 0x00 0x00>;
+		fts,touch-cornerzone-filter-hor1 = <0x00 0x00 0x00 0x00 0xaa 0xaa 0x00 0x00
+						    0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00
+						    0x00 0x02 0x00 0x8b5 0xaa 0x95f 0x00 0x00
+						    0x00 0x03 0x00 0x00 0x00 0x00 0x00 0x00>;
+		fts,touch-cornerzone-filter-ver = <0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+						   0x00 0x01 0x00 0x00 0x00 0x00 0x00 0x00
+						   0x00 0x02 0x00 0x833 0x96 0x95f 0x00 0x00
+						   0x00 0x03 0x3a1 0x833 0x437 0x95f 0x00 0x00>;
+		fts,touch-edgezone-filter-hor = <0x01 0x00 0x00 0x00 0x437 0x3c 0x00 0x00
+						 0x01 0x01 0x00 0x923 0x437 0x95f 0x00 0x00
+						 0x01 0x02 0x00 0x00 0x3c 0x95f 0x00 0x00
+						 0x01 0x03 0x3fb 0x00 0x437 0x95f 0x00 0x00>;
+		fts,touch-edgezone-filter-ver = <0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+						 0x01 0x01 0x00 0x00 0x00 0x00 0x00 0x00
+						 0x01 0x02 0x00 0x00 0x3c 0x923 0x00 0x00
+						 0x01 0x03 0x3fb 0x00 0x437 0x923 0x00 0x00>;
+		fts,touch-deadzone-filter-hor = <0x02 0x00 0x00 0x00 0x437 0x00 0x00 0x00
+						 0x02 0x01 0x00 0x95f 0x437 0x95f 0x00 0x00
+						 0x02 0x02 0x00 0x00 0x00 0x95f 0x00 0x00
+						 0x02 0x03 0x437 0x00 0x437 0x95f 0x00 0x00>;
+		fts,touch-deadzone-filter-ver = <0x02 0x00 0x00 0x00 0x00 0x00 0x00 0x00
+						 0x02 0x01 0x00 0x00 0x00 0x00 0x00 0x00
+						 0x02 0x02 0x00 0x00 0x00 0x95f 0x00 0x00
+						 0x02 0x03 0x437 0x00 0x437 0x95f 0x00 0x00>;
+		panel = <&psyche_l3a_panel>;
+
+		fts,cfg_0 {
+			fts,tp-vendor = <0x38>;
+			fts,fw-name = "st_fts_l3a.ftb";
+			fts,limit-name = "stm_fts_production_limits.csv";
+		};
+	};
+};
+
+/* Display subsystem + L3A DSC panel (60 Hz stock mode, 1.10 Gbps stock DSI rate) */
+&mdss {
+	status = "okay";
+	memory-region = <&psyche_splash>;
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l9a>;
+	refgen-supply = <&psyche_refgen>;
+	pinctrl-0 = <&psyche_panel_te>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	psyche_l3a_panel: panel@0 {
+		compatible = "xiaomi,psyche-l3a-42-02-0a";
+		reg = <0>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+		vddio-supply = <&vreg_l14a_panel>;
+		dvdd-supply = <&vreg_l2c_panel>;
+		vci-supply = <&vreg_l11c_panel>;
+
+		port {
+			psyche_l3a_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	qcom,te-source = "mdp_vsync_p";
+	remote-endpoint = <&psyche_l3a_in>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l5a>;
+	status = "okay";
+};
+
+/* Adreno 650 GPU + GMU for out-of-tree KGSL (msm.skip_gpu=1 keeps msm's adreno off) */
+&gpu {
+	status = "okay";
+	qcom,chipid = <0x06050002>;
+	qcom,ubwc-mode = <4>;
+	interconnects = <&gem_noc MASTER_GRAPHICS_3D 0 &mc_virt SLAVE_EBI_CH0 0>;
+	interconnect-names = "gfx-mem";
+	qcom,bus-table-ddr = <0 0xbebc2 0x11e1a3 0x1ae1b6 0x209a8e 0x28973c 0x2dc6c0 0x3c9e30
+			      0x50a524 0x5caf6a 0x6b86db 0x7cb163>;
+	qcom,bus-table-ddr7 = <0 0xbebc2 0x11e1a3 0x1ae1b6 0x209a8e 0x28973c 0x2dc6c0 0x3c9e30
+			       0x50a524 0x5caf6a 0x6b86db 0x7cb163>;
+	qcom,bus-table-ddr8 = <0 0xbebc2 0x11e1a3 0x1ae1b6 0x209a8e 0x28973c 0x2dc6c0 0x3c9e30
+			       0x5caf6a 0x6b86db 0x7cb163 0xa3140c>;
+};
+
+&gmu { status = "okay"; };
+
+&gpu_opp_table {
+	opp-670000000 { qcom,bus-freq = <11>; qcom,bus-freq-ddr7 = <11>; qcom,bus-freq-ddr8 = <11>; };
+	opp-587000000 { qcom,bus-freq = <11>; qcom,bus-freq-ddr7 = <11>; qcom,bus-freq-ddr8 = <11>; };
+	opp-525000000 { qcom,bus-freq = <9>;  qcom,bus-freq-ddr7 = <9>;  qcom,bus-freq-ddr8 = <8>;  };
+	opp-490000000 { qcom,bus-freq = <9>;  qcom,bus-freq-ddr7 = <9>;  qcom,bus-freq-ddr8 = <8>;  };
+	opp-441600000 { qcom,bus-freq = <9>;  qcom,bus-freq-ddr7 = <9>;  qcom,bus-freq-ddr8 = <8>;  };
+	opp-400000000 { qcom,bus-freq = <7>;  qcom,bus-freq-ddr7 = <7>;  qcom,bus-freq-ddr8 = <8>;  };
+	opp-305000000 { qcom,bus-freq = <3>;  qcom,bus-freq-ddr7 = <3>;  qcom,bus-freq-ddr8 = <3>;  };
+};
+
+/* Downstream PON restart codes for Xiaomi psyche bootloader */
+&pon {
+	mode-bootloader = <0x02>;
+	mode-normal = <0x20>;
+	mode-recovery = <0x01>;
+};
+
+&pon_pwrkey { status = "okay"; };
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&pm8150_gpios {
+	vol_up_n: vol-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>;
+		input-enable;
+		bias-pull-up;
+	};
+};
+
+/* UFS 3.1 + Inline Crypto Engine (ICE regs/clock/OPP injected by prepare-coloros-dtb.py) */
+&ufs_mem_hc {
+	vcc-supply = <&vreg_l17a>;
+	vcc-max-microamp = <800000>;
+	vccq-supply = <&vreg_l6a>;
+	vccq-max-microamp = <800000>;
+	vccq2-supply = <&vreg_s4a>;
+	vccq2-max-microamp = <800000>;
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&vreg_l5a>;
+	vdda-pll-supply = <&vreg_l9a>;
+	status = "okay";
+};
+
+/* USB 2.0 peripheral-only (ADB/MTP), proven psyche configuration; no Type-C role switch */
+&usb_1 {
+	/* Required for cold-boot without fastboot SSPHY init (HS-only dwc3) */
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb_1_dwc3 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+};
+
+&usb_1_hsphy {
+	vdda-pll-supply = <&vreg_l5a>;
+	vdda18-supply = <&vreg_l12a>;
+	vdda33-supply = <&vreg_l2a>;
+	status = "okay";
+};
+
+/* Staged peripheral bring-up (see header) */
+#if PSYCHE_STAGE >= 1
+#include "psyche-pmic-thermal-battery.dtsi"
+#endif
+#if PSYCHE_STAGE >= 2 && !defined(PSYCHE_SKIP_PERIPHERALS)
+#include "psyche-peripherals.dtsi"
+#endif
+#if PSYCHE_STAGE >= 3
+#include "psyche-rproc-media.dtsi"
+#endif
+#if PSYCHE_STAGE >= 4
+#include "psyche-wireless.dtsi"
+#endif
+#if PSYCHE_STAGE >= 5
+#include "psyche-audio.dtsi"
+#endif
+#if PSYCHE_STAGE >= 6
+#include "psyche-modem-fod.dtsi"
+#if !defined(PSYCHE_FOD_ONLY) && !defined(PSYCHE_SKIP_PERIPHERALS)
+#include "psyche-camera.dtsi"
+#endif
+#endif

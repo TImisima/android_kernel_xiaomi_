@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * P3: Mainline Q6v5 PAS Remoteproc (ADSP / CDSP / SLPI), FastRPC,
+ * and Mainline Iris / Venus Hardware Video Codec.
+ *
+ * Firmware files reside on /vendor/firmware_mnt/image/ (loaded via ueventd fallback).
+ * Stage: PSYCHE_STAGE >= 3. No extra TLMM GPIOs.
+ */
+
+&adsp {
+	firmware-name = "adsp.mdt";
+	status = "okay";
+};
+
+&cdsp {
+	firmware-name = "cdsp.mdt";
+	status = "okay";
+};
+
+&slpi {
+	firmware-name = "slpi.mdt";
+	status = "okay";
+};
+
+&venus {
+	firmware-name = "venus.mdt";
+	memory-region = <&video_mem>;
+	status = "okay";
+};
