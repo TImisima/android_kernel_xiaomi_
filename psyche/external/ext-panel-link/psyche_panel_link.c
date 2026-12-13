@@ -879,11 +879,19 @@ static int __init psyche_panel_link_init(void)
 				of_find_compatible_node(NULL, NULL, "qcom,sm8250-dpu");
 			unsigned long flags = dsi->mode_flags;
 
+			u8 bl[2] = {};
+			ssize_t bl_ret = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+							   bl, sizeof(bl));
+			u16 cur_bl = (bl_ret == sizeof(bl)) ? (((u16)bl[0] << 8) | bl[1]) : 0;
+
 			dev_info(&dsi->dev,
-				 "psyche panel link: panel already awake (0x9c), skipping redundant stock replay\n");
-			dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-			mipi_dsi_dcs_set_display_brightness_large(dsi, 0x600);
-			dsi->mode_flags = flags;
+				 "psyche panel link: panel already awake (0x9c, bl=%u), skipping redundant stock replay\n",
+				 cur_bl);
+			if (!cur_bl) {
+				dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+				mipi_dsi_dcs_set_display_brightness_large(dsi, 0x600);
+				dsi->mode_flags = flags;
+			}
 			if (dpu_node) {
 				struct platform_device *dpu_pdev = of_find_device_by_node(dpu_node);
 

@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/math.h>
 #include <linux/mfd/syscon.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -40,6 +41,11 @@
 static bool psyche_dsi_stock_rate;
 module_param_named(psyche_dsi_stock_rate, psyche_dsi_stock_rate, bool, 0400);
 MODULE_PARM_DESC(psyche_dsi_stock_rate, "Test the Xiaomi 12X L3A stock DSI rate");
+
+bool psyche_cont_splash = true;
+module_param_named(psyche_cont_splash, psyche_cont_splash, bool, 0444);
+MODULE_PARM_DESC(psyche_cont_splash,
+	"Preserve bootloader DSI/panel state on Xiaomi 12X (psyche) first boot");
 
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc);
 
@@ -205,6 +211,7 @@ struct msm_dsi_host {
 	bool registered;
 	bool power_on;
 	bool enabled;
+	bool keep_opp_on;
 	int irq;
 };
 
@@ -569,8 +576,9 @@ error:
 
 void dsi_link_clk_disable_6g(struct msm_dsi_host *msm_host)
 {
-	/* Drop the performance state vote */
-	dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
+	/* Drop the performance state vote only when not preserving an active host OPP */
+	if (!msm_host->keep_opp_on)
+		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
 	clk_disable_unprepare(msm_host->esc_clk);
 	clk_disable_unprepare(msm_host->pixel_clk);
 	clk_disable_unprepare(msm_host->byte_intf_clk);
@@ -1002,6 +1010,9 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	}
 
 	data |= DSI_CTRL_ENABLE;
+	if (!(flags & MIPI_DSI_MODE_VIDEO) &&
+	    (dsi_read(msm_host, REG_DSI_CTRL) & DSI_CTRL_CMD_MODE_EN))
+		data |= DSI_CTRL_CMD_MODE_EN;
 
 	dsi_write(msm_host, REG_DSI_CTRL, data);
 
@@ -1942,6 +1953,18 @@ static void dsi_error(struct msm_dsi_host *msm_host)
 	/* disable dsi error interrupt */
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
 
+	if (of_machine_is_compatible("xiaomi,psyche"))
+		dev_warn_ratelimited(&msm_host->pdev->dev,
+			"psyche dsi_error raw: intr=%#x fifo=%#x ack=%#x to=%#x phy=%#x st0=%#x clk=%#x ctrl=%#x\n",
+			dsi_read(msm_host, REG_DSI_INTR_CTRL),
+			dsi_read(msm_host, REG_DSI_FIFO_STATUS),
+			dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS),
+			dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS),
+			dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR),
+			dsi_read(msm_host, REG_DSI_STATUS0),
+			dsi_read(msm_host, REG_DSI_CLK_STATUS),
+			dsi_read(msm_host, REG_DSI_CTRL));
+
 	dsi_clk_status(msm_host);
 	dsi_fifo_status(msm_host);
 	dsi_ack_err_status(msm_host);
@@ -2470,7 +2493,15 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 
 	/* TODO: unvote for bus bandwidth */
 
+	/*
+	 * Do not drop the MMCX OPP vote during DCS xfer_restore while the DSI
+	 * host stays powered on (otherwise MMCX can brown out after genpd
+	 * late-init before DPU enables, causing DSI errors / cmd DMA timeout).
+	 */
+	if (of_machine_is_compatible("xiaomi,psyche") && msm_host->power_on)
+		msm_host->keep_opp_on = true;
 	cfg_hnd->ops->link_clk_disable(msm_host);
+	msm_host->keep_opp_on = false;
 	pm_runtime_put(&msm_host->pdev->dev);
 }
 
@@ -2750,6 +2781,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	bool cont_splash = false;
 	int ret = 0;
 
 	mutex_lock(&msm_host->dev_mutex);
@@ -2773,7 +2805,47 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	}
 
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (psyche_cont_splash && !is_bonded_dsi && !msm_host->id &&
+	    msm_dsi_phy_cont_splash_active(phy) &&
+	    of_machine_is_compatible("xiaomi,psyche")) {
+		u32 ctrl = dsi_read(msm_host, REG_DSI_CTRL);
+		unsigned long cur_byte = clk_get_rate(msm_host->byte_clk);
+		unsigned long cur_pclk = clk_get_rate(msm_host->pixel_clk);
+		unsigned long cur_intf = msm_host->byte_intf_clk ?
+					 clk_get_rate(msm_host->byte_intf_clk) :
+					 msm_host->byte_intf_clk_rate;
+
+		if ((ctrl & DSI_CTRL_ENABLE) && !(ctrl & DSI_CTRL_VID_MODE_EN) &&
+		    abs_diff(cur_byte, msm_host->byte_clk_rate) < 100000 &&
+		    abs_diff(cur_pclk, msm_host->pixel_clk_rate) < 100000) {
+			cont_splash = true;
+			dev_info(&msm_host->pdev->dev,
+				 "psyche cont_splash: preserving live DSI0 host (ctrl=%#x fifo=%#x byte=%lu pclk=%lu intf=%lu)\n",
+				 ctrl, dsi_read(msm_host, REG_DSI_FIFO_STATUS),
+				 cur_byte, cur_pclk, cur_intf);
+		} else {
+			dev_warn(&msm_host->pdev->dev,
+				 "psyche cont_splash: DSI0 host mismatch (ctrl=%#x byte=%lu/%lu pclk=%lu/%lu), full reset\n",
+				 ctrl, cur_byte, msm_host->byte_clk_rate,
+				 cur_pclk, msm_host->pixel_clk_rate);
+			msm_dsi_phy_finish_cont_splash(phy);
+		}
+	}
+
+	if (cont_splash) {
+		unsigned long cur_byte = clk_get_rate(msm_host->byte_clk);
+		unsigned long cur_intf = msm_host->byte_intf_clk ?
+					 clk_get_rate(msm_host->byte_intf_clk) :
+					 msm_host->byte_intf_clk_rate;
+
+		/* Vote MMCX OPP without perturbing live byte/PLL dividers. */
+		ret = dev_pm_opp_set_rate(&msm_host->pdev->dev, cur_byte);
+		if (!ret && msm_host->byte_intf_clk &&
+		    abs_diff(cur_intf, msm_host->byte_intf_clk_rate) >= 100000)
+			ret = clk_set_rate(msm_host->byte_intf_clk, msm_host->byte_intf_clk_rate);
+	} else {
+		ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+	}
 	if (!ret)
 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret) {
@@ -2790,6 +2862,13 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	}
 
 	dsi_timing_setup(msm_host, is_bonded_dsi);
+	/*
+	 * Always soft-reset the DSI host controller digital FIFOs/DMA engine
+	 * even during cont_splash: on normal/cold boot ABL can leave stale
+	 * DLN0..3 HS_FIFO_UNDERFLOW (0x99991010) that wedges the first DCS
+	 * read. Soft-resetting only the controller does not touch DSI PHY/PLL
+	 * or the command-mode OLED panel GRAM.
+	 */
 	dsi_sw_reset(msm_host);
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 

@@ -208,19 +208,21 @@ static const struct freq_tbl ftbl_disp_cc_mdss_ahb_clk_src[] = {
 	{ }
 };
 
+static struct clk_init_data disp_cc_mdss_ahb_clk_src_init = {
+	.name = "disp_cc_mdss_ahb_clk_src",
+	.parent_data = disp_cc_parent_data_3,
+	.num_parents = ARRAY_SIZE(disp_cc_parent_data_3),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_shared_ops,
+};
+
 static struct clk_rcg2 disp_cc_mdss_ahb_clk_src = {
 	.cmd_rcgr = 0x22bc,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = disp_cc_parent_map_3,
 	.freq_tbl = ftbl_disp_cc_mdss_ahb_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "disp_cc_mdss_ahb_clk_src",
-		.parent_data = disp_cc_parent_data_3,
-		.num_parents = ARRAY_SIZE(disp_cc_parent_data_3),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
-	},
+	.clkr.hw.init = &disp_cc_mdss_ahb_clk_src_init,
 };
 
 static const struct freq_tbl ftbl_disp_cc_mdss_byte0_clk_src[] = {
@@ -554,19 +556,21 @@ static const struct freq_tbl ftbl_disp_cc_mdss_mdp_clk_src[] = {
 	{ }
 };
 
+static struct clk_init_data disp_cc_mdss_mdp_clk_src_init = {
+	.name = "disp_cc_mdss_mdp_clk_src",
+	.parent_data = disp_cc_parent_data_5,
+	.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_shared_ops,
+};
+
 static struct clk_rcg2 disp_cc_mdss_mdp_clk_src = {
 	.cmd_rcgr = 0x20c8,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = disp_cc_parent_map_5,
 	.freq_tbl = ftbl_disp_cc_mdss_mdp_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "disp_cc_mdss_mdp_clk_src",
-		.parent_data = disp_cc_parent_data_5,
-		.num_parents = ARRAY_SIZE(disp_cc_parent_data_5),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_shared_ops,
-	},
+	.clkr.hw.init = &disp_cc_mdss_mdp_clk_src_init,
 };
 
 static struct clk_rcg2 disp_cc_mdss_pclk0_clk_src = {
@@ -1373,6 +1377,17 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 
 	/* Keep some clocks always-on */
 	qcom_branch_set_clk_en(regmap, 0x605c); /* DISP_CC_XO_CLK */
+
+	/*
+	 * Preserve live bootloader MDP/AHB RCG frequencies on Xiaomi 12X
+	 * (psyche) continuous splash handoff instead of parking them down to
+	 * 19.2 MHz BI_TCXO during clock registration (which starves DSI0
+	 * mid-frame and triggers CMD_MDP_FIFO_UNDERFLOW / panel DSC errors).
+	 */
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		disp_cc_mdss_ahb_clk_src_init.ops = &clk_rcg2_shared_no_init_park_ops;
+		disp_cc_mdss_mdp_clk_src_init.ops = &clk_rcg2_shared_no_init_park_ops;
+	}
 
 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
 

@@ -11,6 +11,7 @@
 #include <linux/irqchip.h>
 #include <linux/irqdesc.h>
 #include <linux/irqchip/chained_irq.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -44,6 +45,7 @@ struct msm_mdss {
 	struct icc_path *mdp_path[2];
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
+	bool cont_splash_rpm_held;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -497,6 +499,21 @@ static const struct dev_pm_ops mdss_pm_ops = {
 	SET_RUNTIME_PM_OPS(mdss_runtime_suspend, mdss_runtime_resume, NULL)
 };
 
+void msm_mdss_release_cont_splash_pm(struct device *dev)
+{
+	struct msm_mdss *mdss;
+
+	if (!dev || !of_machine_is_compatible("xiaomi,psyche"))
+		return;
+
+	mdss = dev_get_drvdata(dev);
+	if (!mdss || !mdss->cont_splash_rpm_held)
+		return;
+
+	mdss->cont_splash_rpm_held = false;
+	pm_runtime_put(dev);
+}
+
 static int mdss_probe(struct platform_device *pdev)
 {
 	struct msm_mdss *mdss;
@@ -511,6 +528,18 @@ static int mdss_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, mdss);
 
 	/*
+	 * On Xiaomi 12X (psyche), ABL leaves DPU 60 Hz autorefresh running
+	 * across kernel boot. Hold MDSS runtime PM active until dpu_kms_hw_init()
+	 * cleanly stops autorefresh so child probes (such as DSI version read)
+	 * cannot gate DISP_CC_MDSS_MDP_CLK / GCC_DISP_HF_AXI_CLK mid-frame and
+	 * trigger CMD_MDP_FIFO_UNDERFLOW + truncated DSC packets.
+	 */
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		if (!pm_runtime_resume_and_get(dev))
+			mdss->cont_splash_rpm_held = true;
+	}
+
+	/*
 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
 	 * level parent: MDSS, and children: MDP5/DPU, DSI, HDMI, eDP etc.
 	 * Populate the children devices, find the MDP5/DPU node, and then add
@@ -519,6 +548,7 @@ static int mdss_probe(struct platform_device *pdev)
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "failed to populate children devices\n");
+		msm_mdss_release_cont_splash_pm(dev);
 		msm_mdss_destroy(mdss);
 		return ret;
 	}
@@ -531,6 +561,7 @@ static void mdss_remove(struct platform_device *pdev)
 	struct msm_mdss *mdss = platform_get_drvdata(pdev);
 
 	of_platform_depopulate(&pdev->dev);
+	msm_mdss_release_cont_splash_pm(&pdev->dev);
 
 	msm_mdss_destroy(mdss);
 }

@@ -1306,16 +1306,6 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
-	/*
-	 * Now we need to read the HW catalog and initialize resources such as
-	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
-	 */
-	rc = _dpu_kms_mmu_init(dpu_kms);
-	if (rc) {
-		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
-		goto err_pm_put;
-	}
-
 	dpu_kms->mdss = qcom_ubwc_config_get_data();
 	if (IS_ERR(dpu_kms->mdss)) {
 		rc = PTR_ERR(dpu_kms->mdss);
@@ -1335,6 +1325,11 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		goto err_pm_put;
 	}
 
+	/*
+	 * Stop inherited bootloader autorefresh and wait for any in-flight
+	 * splash frame to finish BEFORE attaching the DPU IOMMU domain or
+	 * releasing MDSS boot runtime PM.
+	 */
 	if (psyche_early_autorefresh_off && of_machine_is_compatible("xiaomi,psyche")) {
 		struct dpu_hw_intf *intf = dpu_rm_get_intf(&dpu_kms->rm, INTF_1);
 
@@ -1342,6 +1337,28 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 			dev_info(&dpu_kms->pdev->dev, "psyche early DSI0 autorefresh check\n");
 			intf->ops.disable_autorefresh(intf, 0, 2400);
 		}
+	}
+	msm_mdss_release_cont_splash_pm(dpu_kms->dev->dev->parent);
+
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		struct dev_pm_opp *opp;
+		unsigned long max_freq = ULONG_MAX;
+
+		opp = dev_pm_opp_find_freq_floor(dev->dev, &max_freq);
+		if (!IS_ERR(opp))
+			dev_pm_opp_put(opp);
+
+		dev_pm_opp_set_rate(dev->dev, max_freq);
+	}
+
+	/*
+	 * Now we need to read the HW catalog and initialize resources such as
+	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
+	 */
+	rc = _dpu_kms_mmu_init(dpu_kms);
+	if (rc) {
+		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
+		goto err_pm_put;
 	}
 
 	dpu_kms->hw_mdp = dpu_hw_mdptop_init(dev,
@@ -1427,8 +1444,10 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	return 0;
 
 err_pm_put:
+	msm_mdss_release_cont_splash_pm(dpu_kms->dev->dev->parent);
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 error:
+	msm_mdss_release_cont_splash_pm(dpu_kms->dev->dev->parent);
 	_dpu_kms_hw_destroy(dpu_kms);
 
 	return rc;
@@ -1444,11 +1463,13 @@ static int dpu_kms_init(struct drm_device *ddev)
 	int ret = 0;
 	unsigned long max_freq = ULONG_MAX;
 
-	opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
-	if (!IS_ERR(opp))
-		dev_pm_opp_put(opp);
+	if (!of_machine_is_compatible("xiaomi,psyche")) {
+		opp = dev_pm_opp_find_freq_floor(dev, &max_freq);
+		if (!IS_ERR(opp))
+			dev_pm_opp_put(opp);
 
-	dev_pm_opp_set_rate(dev, max_freq);
+		dev_pm_opp_set_rate(dev, max_freq);
+	}
 
 	ret = msm_kms_init(&dpu_kms->base, &kms_funcs);
 	if (ret) {

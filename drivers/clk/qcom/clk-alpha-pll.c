@@ -1102,6 +1102,10 @@ static int clk_trion_pll_enable(struct clk_hw *hw)
 		return wait_for_pll_enable_active(pll);
 	}
 
+	/* Check if PLL is already enabled, return if enabled */
+	if (trion_pll_is_enabled(pll, regmap))
+		return 0;
+
 	/* Set operation mode to RUN */
 	regmap_write(regmap, PLL_OPMODE(pll), PLL_RUN);
 
@@ -1756,6 +1760,14 @@ static int __alpha_pll_trion_prepare(struct clk_hw *hw, u32 pcal_done)
 	struct clk_alpha_pll *pll = to_clk_alpha_pll(hw);
 	u32 val;
 	int ret;
+
+	/*
+	 * If the PLL is already running (e.g. left active by the bootloader
+	 * for continuous splash), do not toggle it off/on to calibrate while
+	 * live display clocks depend on its output.
+	 */
+	if (trion_pll_is_enabled(pll, pll->clkr.regmap))
+		return 0;
 
 	/* Return early if calibration is not needed. */
 	regmap_read(pll->clkr.regmap, PLL_STATUS(pll), &val);

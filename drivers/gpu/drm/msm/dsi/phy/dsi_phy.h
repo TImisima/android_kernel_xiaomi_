@@ -22,6 +22,7 @@ struct msm_dsi_phy_ops {
 	int (*restore_pll_state)(struct msm_dsi_phy *phy);
 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
 	int (*parse_dt_properties)(struct msm_dsi_phy *phy);
+	bool (*is_cont_splash_live)(struct msm_dsi_phy *phy);
 };
 
 struct msm_dsi_phy_cfg {
@@ -120,6 +121,8 @@ struct msm_dsi_phy {
 	struct clk_hw_onecell_data *provided_clocks;
 
 	bool state_saved;
+	bool cont_splash_active;
+	bool cont_splash_consumed;
 };
 
 /*

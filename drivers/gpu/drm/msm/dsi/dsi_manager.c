@@ -163,10 +163,17 @@ dsi_mgr_phy_enable(int id,
 			}
 		}
 	} else {
-		msm_dsi_host_reset_phy(msm_dsi->host);
+		if (msm_dsi_phy_try_cont_splash(msm_dsi->phy)) {
+			dev_info(&msm_dsi->pdev->dev,
+				 "psyche cont_splash: skipping DSI%d PHY reset\n", id);
+		} else {
+			msm_dsi_host_reset_phy(msm_dsi->host);
+		}
 		ret = enable_phy(msm_dsi, &shared_timings[id]);
-		if (ret)
+		if (ret) {
+			msm_dsi_phy_finish_cont_splash(msm_dsi->phy);
 			return ret;
+		}
 	}
 
 	msm_dsi->phy_enabled = true;
@@ -248,11 +255,14 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
 	if (is_bonded_dsi && msm_dsi1)
 		msm_dsi_host_enable_irq(msm_dsi1->host);
 
+	msm_dsi_phy_finish_cont_splash(msm_dsi->phy);
+
 	return 0;
 
 host1_on_fail:
 	msm_dsi_host_power_off(host);
 host_on_fail:
+	msm_dsi_phy_finish_cont_splash(msm_dsi->phy);
 	dsi_mgr_phy_disable(id);
 phy_en_fail:
 	return ret;

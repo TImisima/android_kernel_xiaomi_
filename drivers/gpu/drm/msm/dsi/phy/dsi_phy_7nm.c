@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/math.h>
 #include <linux/of.h>
 
 #include "dsi_phy.h"
@@ -345,11 +346,43 @@ static void dsi_pll_commit(struct dsi_pll_7nm *pll, struct dsi_pll_config *confi
 	       base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_1);
 }
 
+static int dsi_phy_hw_v4_0_is_pll_on(struct msm_dsi_phy *phy);
+
+static bool dsi_7nm_is_cont_splash_live(struct msm_dsi_phy *phy)
+{
+	u32 ctrl0, phy_status, pll_cntrl, rbuf_ctrl, pll_status;
+
+	ctrl0 = readl(phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+	phy_status = readl(phy->base + REG_DSI_7nm_PHY_CMN_PHY_STATUS);
+	pll_cntrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+	rbuf_ctrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+	pll_status = readl(phy->pll_base + REG_DSI_7nm_PHY_PLL_COMMON_STATUS_ONE);
+
+	dev_info(&phy->pdev->dev,
+		 "psyche cont_splash PHY probe: ctrl0=%#x phy_status=%#x pll_cntrl=%#x rbuf=%#x pll_status=%#x\n",
+		 ctrl0, phy_status, pll_cntrl, rbuf_ctrl, pll_status);
+
+	return (ctrl0 & 0x7f) == 0x7f &&
+	       (phy_status & BIT(0)) &&
+	       (pll_cntrl & BIT(0)) &&
+	       (rbuf_ctrl & BIT(0)) &&
+	       (pll_status & BIT(0));
+}
+
 static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 				     unsigned long parent_rate)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+	struct msm_dsi_phy *phy = pll_7nm->phy;
 	struct dsi_pll_config config;
+
+	if (phy->cont_splash_active && dsi_phy_hw_v4_0_is_pll_on(phy) &&
+	    abs_diff((u64)rate, pll_7nm->vco_current_rate) < 100000) {
+		dev_info(&phy->pdev->dev,
+			 "psyche cont_splash: keeping live VCO %llu Hz (req %lu Hz)\n",
+			 pll_7nm->vco_current_rate, rate);
+		return 0;
+	}
 
 	dsi_pll_enable_pll_bias(pll_7nm);
 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_7nm->phy->id, rate,
@@ -412,6 +445,19 @@ static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll)
 		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
 		return;
 	} /* else: == 0 */
+
+	/*
+	 * During probe/handoff before first modeset, save_state/recalc_rate read
+	 * PLL registers on a live bootloader PLL. Keep PLL bias enabled while
+	 * PLL_CNTRL is still active so we don't glitch the running splash link.
+	 */
+	if (psyche_cont_splash && !pll->phy->cont_splash_consumed &&
+	    !pll->phy->id && !pll->phy->cphy_mode &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    dsi_phy_hw_v4_0_is_pll_on(pll->phy)) {
+		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+		return;
+	}
 
 	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
 	data &= ~DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
@@ -534,10 +580,21 @@ static int dsi_pll_7nm_start(struct dsi_pll_7nm *pll_7nm)
 static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+	struct msm_dsi_phy *phy = pll_7nm->phy;
 
 	dsi_pll_enable_pll_bias(pll_7nm);
 	if (pll_7nm->slave)
 		dsi_pll_enable_pll_bias(pll_7nm->slave);
+
+	if (psyche_cont_splash && !phy->cont_splash_consumed &&
+	    !phy->id && !pll_7nm->slave && !phy->cphy_mode &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    dsi_7nm_is_cont_splash_live(phy)) {
+		phy->pll_on = true;
+		dev_info(&phy->pdev->dev,
+			 "psyche cont_splash: adopted live DSI0 PLL without dig reset\n");
+		return 0;
+	}
 
 	return dsi_pll_7nm_start(pll_7nm);
 }
@@ -551,6 +608,20 @@ static void dsi_pll_disable_sub(struct dsi_pll_7nm *pll)
 static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+	struct msm_dsi_phy *phy = pll_7nm->phy;
+
+	/*
+	 * During probe/clock-tree setup before first modeset, CCF can briefly
+	 * unprepare and re-prepare the boot PLL. Keep hardware PLL/RBUF live
+	 * while balancing pll_enable_cnt so no dig_reset/relock glitch occurs.
+	 */
+	if (psyche_cont_splash && !phy->cont_splash_consumed &&
+	    !phy->id && !pll_7nm->slave && !phy->cphy_mode &&
+	    of_machine_is_compatible("xiaomi,psyche") &&
+	    dsi_phy_hw_v4_0_is_pll_on(phy)) {
+		dsi_pll_disable_pll_bias(pll_7nm);
+		return;
+	}
 
 	/*
 	 * To avoid any stray glitches while abruptly powering down the PLL
@@ -1007,6 +1078,27 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		return -EINVAL;
 	}
 
+	if (phy->cont_splash_active) {
+		if (!phy->cphy_mode &&
+		    clk_req->bitclk_rate >= 1099999900 &&
+		    clk_req->bitclk_rate <= 1100000100 &&
+		    dsi_7nm_is_cont_splash_live(phy)) {
+			u32 lprx = readl(phy->lane_base + REG_DSI_7nm_PHY_LN_LPRX_CTRL(0));
+
+			if ((lprx & 0x3) != 0x3)
+				dsi_phy_hw_v4_0_config_lpcdrx(phy, true);
+			phy->pll_on = true;
+			dev_info(&phy->pdev->dev,
+				 "psyche cont_splash: preserved live DSI0 PHY/PLL at %lu Hz (lprx=%#x)\n",
+				 clk_req->bitclk_rate, lprx);
+			return 0;
+		}
+		dev_warn(&phy->pdev->dev,
+			 "psyche cont_splash: PHY/rate mismatch (%lu Hz), falling back to full init\n",
+			 clk_req->bitclk_rate);
+		phy->cont_splash_active = false;
+	}
+
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
 		pr_warn("PLL turned on before configuring PHY\n");
 
@@ -1312,6 +1404,7 @@ const struct msm_dsi_phy_cfg dsi_phy_7nm_cfgs = {
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,
 		.set_continuous_clock = dsi_7nm_set_continuous_clock,
+		.is_cont_splash_live = dsi_7nm_is_cont_splash_live,
 	},
 	.min_pll_rate = 600000000UL,
 #ifdef CONFIG_64BIT

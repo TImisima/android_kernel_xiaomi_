@@ -1500,7 +1500,19 @@ static int clk_rcg2_shared_set_floor_rate_and_parent(struct clk_hw *hw,
 static int clk_rcg2_shared_enable(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 cfg;
 	int ret;
+
+	/*
+	 * If a non-MND shared RCG is already running at its parked_cfg
+	 * (e.g. preserved across continuous splash handoff via
+	 * clk_rcg2_shared_no_init_park_ops), avoid a redundant force-enable
+	 * and CMD_UPDATE pulse that can stall live display clocks mid-frame.
+	 */
+	if (!rcg->mnd_width && clk_rcg2_is_enabled(hw) > 0 &&
+	    !regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, &cfg) &&
+	    cfg == rcg->parked_cfg)
+		return 0;
 
 	/*
 	 * Set the update bit because required configuration has already

@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
@@ -771,7 +772,7 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 	 * link clocks. Restore PLL status if its PLL is being used as clock
 	 * source.
 	 */
-	if (phy->usecase != MSM_DSI_PHY_SLAVE) {
+	if (phy->usecase != MSM_DSI_PHY_SLAVE && !phy->cont_splash_active) {
 		ret = msm_dsi_phy_pll_restore_state(phy);
 		if (ret) {
 			DRM_DEV_ERROR(dev, "%s: failed to restore phy state, %d\n",
@@ -786,6 +787,7 @@ pll_restor_fail:
 	if (phy->cfg->ops.disable)
 		phy->cfg->ops.disable(phy);
 phy_en_fail:
+	phy->cont_splash_active = false;
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 reg_en_fail:
 	pm_runtime_put(dev);
@@ -793,10 +795,55 @@ res_en_fail:
 	return ret;
 }
 
+bool msm_dsi_phy_try_cont_splash(struct msm_dsi_phy *phy)
+{
+	struct device *dev;
+	bool live = false;
+
+	if (!phy || !psyche_cont_splash || phy->cont_splash_consumed)
+		return false;
+
+	if (phy->id || phy->usecase != MSM_DSI_PHY_STANDALONE || phy->cphy_mode ||
+	    !phy->cfg->ops.is_cont_splash_live ||
+	    !of_machine_is_compatible("xiaomi,psyche")) {
+		phy->cont_splash_consumed = true;
+		return false;
+	}
+
+	dev = &phy->pdev->dev;
+	if (pm_runtime_resume_and_get(dev)) {
+		phy->cont_splash_consumed = true;
+		return false;
+	}
+
+	live = phy->cfg->ops.is_cont_splash_live(phy);
+	pm_runtime_put(dev);
+
+	phy->cont_splash_consumed = true;
+	phy->cont_splash_active = live;
+	return live;
+}
+
+bool msm_dsi_phy_cont_splash_active(const struct msm_dsi_phy *phy)
+{
+	return phy && phy->cont_splash_active;
+}
+
+void msm_dsi_phy_finish_cont_splash(struct msm_dsi_phy *phy)
+{
+	if (phy) {
+		phy->cont_splash_active = false;
+		phy->cont_splash_consumed = true;
+	}
+}
+
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
 {
 	if (!phy || !phy->cfg->ops.disable)
 		return;
+
+	phy->cont_splash_active = false;
+	phy->cont_splash_consumed = true;
 
 	phy->cfg->ops.disable(phy);
 

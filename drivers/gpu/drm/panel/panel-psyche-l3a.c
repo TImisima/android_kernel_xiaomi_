@@ -45,6 +45,10 @@ static bool vendor_health_read;
 module_param_named(vendor_health_read, vendor_health_read, bool, 0400);
 MODULE_PARM_DESC(vendor_health_read, "Run the L3A vendor health read after the initial scanout");
 
+static bool cont_splash = true;
+module_param_named(cont_splash, cont_splash, bool, 0444);
+MODULE_PARM_DESC(cont_splash, "Adopt live bootloader L3A panel state on first boot");
+
 struct l3a_mp_42_02_0a_dsc {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -64,6 +68,7 @@ struct l3a_mp_42_02_0a_dsc {
 	bool prepared;
 	bool hbm_enabled;
 	bool dc_enabled;
+	bool cont_splash_done;
 };
 
 static struct l3a_mp_42_02_0a_dsc *g_psyche_panel_ctx;
@@ -1041,6 +1046,7 @@ static int l3a_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 	struct l3a_mp_42_02_0a_dsc *ctx = to_l3a_mp_42_02_0a_dsc(panel);
 	struct device *dev = &ctx->dsi->dev;
 	struct drm_dsc_picture_parameter_set pps;
+	bool adopted_splash = false;
 	int ret;
 
 	ret = psyche_l3a_power_on(ctx);
@@ -1049,39 +1055,82 @@ static int l3a_mp_42_02_0a_dsc_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
-	l3a_mp_42_02_0a_dsc_reset(ctx);
+	if (!ctx->cont_splash_done) {
+		ctx->cont_splash_done = true;
+		if (cont_splash) {
+			u8 mode = 0;
+			u8 bl[2] = {};
+			int pm_ret;
 
-	ret = l3a_mp_42_02_0a_dsc_on(ctx);
-	if (ret < 0) {
-		dev_err(dev, "Failed to initialize panel: %d\n", ret);
-		goto power_off;
-	}
+			pm_ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+			if (pm_ret) {
+				usleep_range(2000, 3000);
+				pm_ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+			}
+			if (!pm_ret && mode == 0x9c) {
+				ssize_t bl_ret = mipi_dsi_dcs_read(ctx->dsi,
+								   MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+								   bl, sizeof(bl));
+				u16 abl_bl = (bl_ret == sizeof(bl)) ?
+					     (((u16)bl[0] << 8) | bl[1]) : 0;
 
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-
-	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
-	if (ret < 0) {
-		dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
-		goto power_off;
-	}
-
-	/* The vendor sequence enables compression through DCS 0x90. */
-	if (!vendor_compression_enable) {
-		ret = mipi_dsi_compression_mode(ctx->dsi, true);
-		if (ret < 0) {
-			dev_err(dev, "failed to enable compression mode: %d\n", ret);
-			goto power_off;
+				if (abl_bl > 0 && abl_bl <= 4095 && ctx->panel.backlight)
+					ctx->panel.backlight->props.brightness = abl_bl;
+				dev_info(dev,
+					 "L3A cont_splash handoff: panel already awake (0x0a=%#x, 0x52=%zd:[%02x %02x], bl=%u), skipping reset & init\n",
+					 mode, bl_ret, bl[0], bl[1],
+					 ctx->panel.backlight ? ctx->panel.backlight->props.brightness : 0);
+				adopted_splash = true;
+			} else {
+				dev_info(dev,
+					 "L3A cont_splash fallback: 0x0a read rc=%d mode=%#x, running full init\n",
+					 pm_ret, mode);
+				/*
+				 * If the panel is still in Sleep-Out (bit 4 set), exit cleanly via
+				 * Display Off + Sleep In + 120 ms before HW reset so we never violate
+				 * the MIPI 120 ms Sleep-Out reset recovery window.
+				 */
+				if (!pm_ret && (mode & 0x10))
+					l3a_mp_42_02_0a_dsc_off(ctx);
+			}
 		}
 	}
 
-	if (read_power_mode) {
-		u8 mode;
+	if (!adopted_splash) {
+		l3a_mp_42_02_0a_dsc_reset(ctx);
 
-		ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
-		if (ret < 0)
-			dev_warn(dev, "panel power mode read failed: %d\n", ret);
-		else
-			dev_info(dev, "panel power mode readback %#x\n", mode);
+		ret = l3a_mp_42_02_0a_dsc_on(ctx);
+		if (ret < 0) {
+			dev_err(dev, "Failed to initialize panel: %d\n", ret);
+			goto power_off;
+		}
+
+		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+
+		ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+		if (ret < 0) {
+			dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
+			goto power_off;
+		}
+
+		/* The vendor sequence enables compression through DCS 0x90. */
+		if (!vendor_compression_enable) {
+			ret = mipi_dsi_compression_mode(ctx->dsi, true);
+			if (ret < 0) {
+				dev_err(dev, "failed to enable compression mode: %d\n", ret);
+				goto power_off;
+			}
+		}
+
+		if (read_power_mode) {
+			u8 mode;
+
+			ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+			if (ret < 0)
+				dev_warn(dev, "panel power mode read failed: %d\n", ret);
+			else
+				dev_info(dev, "panel power mode readback %#x\n", mode);
+		}
 	}
 
 	{
