@@ -18,6 +18,7 @@
 #include "msm_gem.h"
 #include "dpu_hw_catalog.h"
 #include "dpu_hw_ctl.h"
+#include "dpu_hw_dspp.h"
 #include "dpu_hw_lm.h"
 #include "dpu_hw_interrupts.h"
 #include "dpu_hw_top.h"
@@ -101,6 +102,10 @@ struct dpu_kms {
 	atomic_t bandwidth_ref;
 	struct icc_path *path[2];
 	u32 num_paths;
+
+	/* xiaomi,psyche SM8250 DSPP LUT clock and SDE_DSPP_* CRTC properties */
+	struct clk *psyche_lut_clk;
+	struct drm_property *psyche_dspp_props[PSYCHE_DSPP_PROP_MAX];
 };
 
 struct vsync_info {

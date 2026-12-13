@@ -9,10 +9,12 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 
+#include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/of_irq.h>
 #include <linux/pm_opp.h>
+#include <dt-bindings/clock/qcom,dispcc-sm8250.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_managed.h>
@@ -899,20 +901,45 @@ static int psyche_display_caps(struct dpu_kms *kms)
 			continue;
 		drm_object_attach_property(&conn->base, retire_fence, 0);
 		ret = psyche_attach_caps(dev, &conn->base, prop,
-					 "display type=primary\npanel mode=command\n");
+					 "display type=primary\n"
+					 "panel mode=command\n"
+					 "panel name=xiaomi 42 02 0a cmd dsc dsi panel\n");
 		if (ret)
 			break;
 	}
 	drm_connector_list_iter_end(&iter);
 	if (ret)
 		return ret;
-	scnprintf(caps, sizeof(caps),
-		  "max_mdp_clk=%llu\nmax_linewidth=%u\nqseed_type=qseed3lite\n",
-		  kms->perf.max_core_clk_rate, kms->catalog->caps->max_mixer_width);
+	{
+		u32 hw_rev = readl_relaxed(kms->mmio + 0x0);
+
+		if (!hw_rev)
+			hw_rev = 0x60000000U;
+		scnprintf(caps, sizeof(caps),
+			  "max_mdp_clk=%llu\nmax_linewidth=%u\nqseed_type=qseed3lite\nhw_version=%u\n",
+			  kms->perf.max_core_clk_rate,
+			  kms->catalog->caps->max_mixer_width,
+			  hw_rev);
+	}
+
+	for (ret = 0; ret < PSYCHE_DSPP_PROP_MAX; ret++) {
+		const char *pname = dpu_dspp_psyche_prop_name(ret);
+
+		kms->psyche_dspp_props[ret] = drm_property_create(dev,
+					DRM_MODE_PROP_BLOB, pname, 0);
+		if (!kms->psyche_dspp_props[ret])
+			return -ENOMEM;
+	}
+	ret = 0;
 
 	drm_for_each_crtc(crtc, dev) {
+		int p;
+
 		drm_object_attach_property(&crtc->base, output_fence, 0);
 		drm_object_attach_property(&crtc->base, output_fence_offset, 0);
+		for (p = 0; p < PSYCHE_DSPP_PROP_MAX; p++)
+			drm_object_attach_property(&crtc->base,
+						   kms->psyche_dspp_props[p], 0);
 		ret = psyche_attach_caps(dev, &crtc->base, prop, caps);
 		if (ret)
 			return ret;
@@ -1556,6 +1583,11 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+static void psyche_put_lut_clk(void *data)
+{
+	clk_put(data);
+}
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1585,6 +1617,30 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to parse clocks\n");
 
 	dpu_kms->num_clocks = ret;
+
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		struct of_phandle_args clkspec;
+
+		if (!of_parse_phandle_with_args(pdev->dev.of_node, "clocks",
+						"#clock-cells", 0, &clkspec)) {
+			if (clkspec.args_count >= 1) {
+				struct clk *lut_clk;
+
+				clkspec.args[0] = DISP_CC_MDSS_MDP_LUT_CLK;
+				lut_clk = of_clk_get_from_provider(&clkspec);
+				if (!IS_ERR(lut_clk)) {
+					dpu_kms->psyche_lut_clk = lut_clk;
+					devm_add_action_or_reset(dev,
+						psyche_put_lut_clk, lut_clk);
+					dev_info(dev, "psyche: acquired DISP_CC_MDSS_MDP_LUT_CLK\n");
+				} else {
+					dev_warn(dev, "psyche: MDP_LUT_CLK get failed: %ld\n",
+						 PTR_ERR(lut_clk));
+				}
+			}
+			of_node_put(clkspec.np);
+		}
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1618,6 +1674,9 @@ static int __maybe_unused dpu_runtime_suspend(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 
+	if (dpu_kms->psyche_lut_clk)
+		clk_disable_unprepare(dpu_kms->psyche_lut_clk);
+
 	clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
 
 	for (i = 0; i < dpu_kms->num_paths; i++)
@@ -1641,6 +1700,15 @@ static int __maybe_unused dpu_runtime_resume(struct device *dev)
 	if (rc) {
 		DPU_ERROR("clock enable failed rc:%d\n", rc);
 		return rc;
+	}
+
+	if (dpu_kms->psyche_lut_clk) {
+		rc = clk_prepare_enable(dpu_kms->psyche_lut_clk);
+		if (rc) {
+			DPU_ERROR("psyche lut clock enable failed rc:%d\n", rc);
+			clk_bulk_disable_unprepare(dpu_kms->num_clocks, dpu_kms->clocks);
+			return rc;
+		}
 	}
 
 	dpu_vbif_init_memtypes(dpu_kms);

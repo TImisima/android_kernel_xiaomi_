@@ -1152,22 +1152,70 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 {
 	struct drm_crtc_state *state = crtc->state;
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
-	int i;
+	bool psyche_mode = psyche_is_dpu_crtc(crtc);
+	u32 dspp_mask = 0;
+	int i, p;
 
+	if (psyche_mode) {
+		dspp_mask = cstate->psyche_dspp_dirty;
+		if (drm_atomic_crtc_needs_modeset(state) || dpu_crtc->psyche_dspp_restore) {
+			for (p = 0; p < PSYCHE_DSPP_PROP_MAX; p++) {
+				if (cstate->psyche_dspp_blobs[p])
+					dspp_mask |= BIT(p);
+			}
+		}
+	}
 
-	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
+	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state) && !dspp_mask)
 		return;
 
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
 
-		if (!dspp || !dspp->ops.setup_pcc)
+		if (!dspp)
+			continue;
+
+		if (psyche_mode && dspp_mask) {
+			for (p = 0; p < PSYCHE_DSPP_PROP_MAX; p++) {
+				struct drm_property_blob *blob;
+
+				if (!(dspp_mask & BIT(p)))
+					continue;
+				blob = cstate->psyche_dspp_blobs[p];
+				dpu_dspp_setup_psyche_feature(dspp, p,
+					blob ? blob->data : NULL,
+					blob ? blob->length : 0);
+			}
+
+			ctl->ops.update_pending_flush_dspp(ctl,
+				dspp->idx, DPU_DSPP_PCC);
+
+			if ((dspp_mask & BIT(PSYCHE_DSPP_VLUT_V1)) &&
+			    ctl->ops.update_pending_flush) {
+				static const u32 pav_bits[] = {
+					[0] = BIT(3),
+					[1] = BIT(4),
+					[2] = BIT(5),
+					[3] = BIT(19),
+				};
+				unsigned int dspp_i = dspp->idx - DSPP_0;
+
+				if (dspp_i < ARRAY_SIZE(pav_bits))
+					ctl->ops.update_pending_flush(ctl, pav_bits[dspp_i]);
+			}
+			continue;
+		}
+
+		if (!dspp->ops.setup_pcc)
+			continue;
+		if (psyche_mode && cstate->psyche_dspp_blobs[PSYCHE_DSPP_PCC_V4])
 			continue;
 
 		if (!state->ctm) {
@@ -1180,6 +1228,12 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		/* stage config flush mask */
 		ctl->ops.update_pending_flush_dspp(ctl,
 			mixer[i].hw_dspp->idx, DPU_DSPP_PCC);
+	}
+
+	if (psyche_mode && dspp_mask) {
+		dpu_crtc->psyche_dspp_restore = false;
+		pr_info_once("psyche: DPU DSPP hardware color pipeline active (mask=0x%x mixers=%u)\n",
+			     dspp_mask, cstate->num_mixers);
 	}
 }
 
@@ -1292,11 +1346,15 @@ static void dpu_crtc_destroy_state(struct drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	int i;
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
 	if (crtc && (cstate->psyche_fence || cstate->psyche_retire_fence))
 		psyche_dpu_crtc_drop_unarmed_fence(to_dpu_crtc(crtc), cstate);
+
+	for (i = 0; i < PSYCHE_DSPP_PROP_MAX; i++)
+		drm_property_blob_put(cstate->psyche_dspp_blobs[i]);
 
 	__drm_atomic_helper_crtc_destroy_state(state);
 
@@ -1481,6 +1539,15 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 	cstate->psyche_retire_fence = NULL;
 	cstate->psyche_kickoff_armed = false;
 	cstate->psyche_seamless_fps = 0;
+	cstate->psyche_dspp_dirty = 0;
+	{
+		int i;
+
+		for (i = 0; i < PSYCHE_DSPP_PROP_MAX; i++) {
+			if (cstate->psyche_dspp_blobs[i])
+				drm_property_blob_get(cstate->psyche_dspp_blobs[i]);
+		}
+	}
 
 	return &cstate->base;
 }
@@ -1609,6 +1676,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 
 	trace_dpu_crtc_enable(DRMID(crtc), true, dpu_crtc);
 	dpu_crtc->enabled = true;
+	dpu_crtc->psyche_dspp_restore = true;
 
 	if (!old_crtc_state->self_refresh_active) {
 		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
@@ -1727,7 +1795,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm || psyche_is_dpu_crtc(crtc))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -2136,6 +2204,8 @@ static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
 					uint64_t val)
 {
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+	int i;
 
 	if (psyche_is_dpu_crtc(crtc)) {
 		if (!strcmp(property->name, "output_fence")) {
@@ -2158,6 +2228,26 @@ static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
 			cstate->psyche_output_fence_offset = (u32)val;
 			return 0;
 		}
+		for (i = 0; i < PSYCHE_DSPP_PROP_MAX; i++) {
+			struct drm_property_blob *blob = NULL;
+
+			if (property != dpu_kms->psyche_dspp_props[i])
+				continue;
+			if (val) {
+				blob = drm_property_lookup_blob(crtc->dev, val);
+				if (!blob)
+					return -ENOENT;
+				if (blob->length != dpu_dspp_psyche_prop_size(i)) {
+					drm_property_blob_put(blob);
+					return -EINVAL;
+				}
+			}
+			drm_property_blob_put(cstate->psyche_dspp_blobs[i]);
+			cstate->psyche_dspp_blobs[i] = blob;
+			cstate->psyche_dspp_dirty |= BIT(i);
+			state->color_mgmt_changed = true;
+			return 0;
+		}
 	}
 
 	return -EINVAL;
@@ -2169,6 +2259,8 @@ static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
 					uint64_t *val)
 {
 	const struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+	int i;
 
 	if (psyche_is_dpu_crtc(crtc)) {
 		if (!strcmp(property->name, "output_fence")) {
@@ -2177,6 +2269,13 @@ static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
 		}
 		if (!strcmp(property->name, "output_fence_offset")) {
 			*val = cstate->psyche_output_fence_offset;
+			return 0;
+		}
+		for (i = 0; i < PSYCHE_DSPP_PROP_MAX; i++) {
+			if (property != dpu_kms->psyche_dspp_props[i])
+				continue;
+			*val = cstate->psyche_dspp_blobs[i] ?
+			       cstate->psyche_dspp_blobs[i]->base.id : 0;
 			return 0;
 		}
 	}

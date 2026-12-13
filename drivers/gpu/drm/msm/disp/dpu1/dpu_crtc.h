@@ -195,6 +195,7 @@ struct dpu_crtc {
 	u64 psyche_done_seq;
 	struct list_head psyche_fence_list;
 	struct list_head psyche_retire_list;
+	bool psyche_dspp_restore;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -244,6 +245,8 @@ struct dpu_crtc_state {
 	struct dma_fence *psyche_retire_fence;
 	bool psyche_kickoff_armed;
 	u32 psyche_seamless_fps;
+	struct drm_property_blob *psyche_dspp_blobs[PSYCHE_DSPP_PROP_MAX];
+	u32 psyche_dspp_dirty;
 };
 
 #define to_dpu_crtc_state(x) \
