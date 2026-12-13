@@ -277,6 +277,12 @@ qcom_pmic_typec_pdphy_pd_transmit_payload(struct pmic_typec_pdphy *pmic_typec_pd
 	if (ret)
 		goto done;
 
+	/* Keep hardware auto-GoodCRC Spec Rev aligned with negotiated PD revision */
+	regmap_update_bits(pmic_typec_pdphy->regmap,
+			   pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+			   MSG_CONFIG_SPEC_REV_MASK,
+			   negotiated_rev == PD_REV30 ? PD_REV30 : PD_REV20);
+
 	/* Initiate transmit with retry count as indicated by PD revision */
 	val = TX_CONTROL_FRAME_TYPE(type) | TX_CONTROL_SEND_MSG;
 	if (pd_header_rev(msg->header) == PD_REV30)

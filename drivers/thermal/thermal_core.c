@@ -19,7 +19,11 @@
 #include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/of.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/suspend.h>
+#include <linux/uaccess.h>
+#include <linux/uidgid.h>
 
 #define CREATE_TRACE_POINTS
 #include "thermal_trace.h"
@@ -1953,3 +1957,88 @@ error:
 	return result;
 }
 postcore_initcall(thermal_init);
+
+#ifdef CONFIG_PROC_FS
+static DEFINE_MUTEX(psyche_shell_temp_lock);
+static int psyche_shell_temps[3] = { -1, -1, -1 };
+
+static int psyche_read_tz_fallback(const char *tz_name, int fallback)
+{
+	struct thermal_zone_device *tz;
+	int temp = fallback;
+
+	tz = thermal_zone_get_zone_by_name(tz_name);
+	if (!IS_ERR(tz))
+		thermal_zone_get_temp(tz, &temp);
+	return temp;
+}
+
+static int psyche_shell_temp_show(struct seq_file *m, void *v)
+{
+	static const char * const names[3] = {
+		"shell_front", "shell_frame", "shell_back",
+	};
+	static const char * const tz_fallbacks[3] = {
+		"skin-thermal", "skin-msm-thermal", "quiet-thermal",
+	};
+	int vals[3], i;
+
+	mutex_lock(&psyche_shell_temp_lock);
+	for (i = 0; i < 3; i++)
+		vals[i] = psyche_shell_temps[i];
+	mutex_unlock(&psyche_shell_temp_lock);
+
+	for (i = 0; i < 3; i++) {
+		if (vals[i] < 0)
+			vals[i] = psyche_read_tz_fallback(tz_fallbacks[i], 25000);
+		seq_printf(m, "%s\t%d\n", names[i], vals[i]);
+	}
+	return 0;
+}
+
+static int psyche_shell_temp_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, psyche_shell_temp_show, NULL);
+}
+
+static ssize_t psyche_shell_temp_write(struct file *file, const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	char kbuf[64];
+	size_t len = min(count, sizeof(kbuf) - 1);
+	int idx = 0, temp = 0;
+
+	if (copy_from_user(kbuf, ubuf, len))
+		return -EFAULT;
+	kbuf[len] = '\0';
+
+	if (sscanf(kbuf, "%d %d", &idx, &temp) == 2 && idx >= 0 && idx < 3) {
+		mutex_lock(&psyche_shell_temp_lock);
+		psyche_shell_temps[idx] = temp;
+		mutex_unlock(&psyche_shell_temp_lock);
+	}
+	return count;
+}
+
+static const struct proc_ops psyche_shell_temp_fops = {
+	.proc_open = psyche_shell_temp_open,
+	.proc_read = seq_read,
+	.proc_write = psyche_shell_temp_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int __init psyche_shell_temp_proc_init(void)
+{
+	struct proc_dir_entry *pe;
+
+	if (!of_machine_is_compatible("xiaomi,psyche"))
+		return 0;
+
+	pe = proc_create("shell-temp", 0664, NULL, &psyche_shell_temp_fops);
+	if (pe)
+		proc_set_user(pe, KUIDT_INIT(1000), KGIDT_INIT(1000));
+	return 0;
+}
+late_initcall(psyche_shell_temp_proc_init);
+#endif

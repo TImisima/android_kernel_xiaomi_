@@ -1963,8 +1963,15 @@ static int tcpm_ams_start(struct tcpm_port *port, enum tcpm_ams ams)
 			break;
 		}
 	} else {
+		bool tx_ok = tcpm_sink_tx_ok(port);
+
+		if (!tx_ok && of_machine_is_compatible("xiaomi,psyche") &&
+		    port->state == SNK_READY &&
+		    (port->cc1 == TYPEC_CC_RP_1_5 || port->cc2 == TYPEC_CC_RP_1_5))
+			tx_ok = true;
+
 		if (port->negotiated_rev >= PD_REV30 &&
-		    !tcpm_sink_tx_ok(port) &&
+		    !tx_ok &&
 		    ams != SOFT_RESET_AMS &&
 		    ams != HARD_RESET) {
 			port->upcoming_state = INVALID_STATE;

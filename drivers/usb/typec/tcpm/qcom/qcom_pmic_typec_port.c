@@ -186,8 +186,9 @@
 #define SMB5_USBIN_AICL_OPTIONS_CFG			0x1380
 #define SMB5_USBIN_AICL_EN_BIT				BIT(2)
 #define SMB5_USBIN_ICL_STEP_MA				50
-#define SMB5_FCC_MIN_SAFE_CODE				0x3c /* 3000mA */
-#define SMB5_FCC_MAX_SAFE_CODE				0x46 /* 3500mA */
+#define SMB5_FCC_MIN_SAFE_CODE				0x46 /* 3500mA */
+#define SMB5_FCC_MAX_SAFE_CODE				0x50 /* 4000mA */
+#define SMB5_FV_4480MV_CODE				0x58 /* 3600 + 88*10 = 4480mV */
 
 static DEFINE_MUTEX(psyche_smb5_lock);
 static struct pmic_typec_port *psyche_smb5_port;
@@ -195,6 +196,10 @@ static bool psyche_smb5_cp_mode;
 static u32 psyche_smb5_saved_mv = 5000;
 static u32 psyche_smb5_saved_ma = 500;
 static bool psyche_smb5_saved_pd;
+
+static void psyche_smb5_program_locked(struct pmic_typec_port *port,
+				       u32 target_ma, u32 mv, bool is_pd, bool cp_mode);
+static void psyche_smb5_detach_locked(struct pmic_typec_port *port);
 
 #define TYPEC_PMI632_U_USB_WATER_PROTECTION_CFG_REG	0x72
 
@@ -298,8 +303,9 @@ static void qcom_pmic_typec_legacy_vbus_work(struct work_struct *work)
 {
 	struct pmic_typec_port *port =
 		container_of(work, struct pmic_typec_port, legacy_vbus_dwork.work);
-	unsigned int misc = 0;
+	unsigned int misc = 0, apsd = 0, icl_eff = 0;
 	bool vbus_on, cc_attached;
+	bool program_legacy = false, detach_legacy = false;
 
 	mutex_lock(&port->vbus_lock);
 	if (regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc))
@@ -319,15 +325,48 @@ static void qcom_pmic_typec_legacy_vbus_work(struct work_struct *work)
 					 "psyche usb: VBUS present without CC (misc=0x%02x), forcing USB_ROLE_DEVICE\n",
 					 misc);
 		}
+		program_legacy = true;
 	} else if (!vbus_on && port->legacy_vbus_active) {
 		port->legacy_vbus_active = false;
 		if (port->role_sw)
 			usb_role_switch_set_role(port->role_sw, USB_ROLE_NONE);
 		dev_info(port->dev,
 			 "psyche usb: VBUS removed (legacy cable), restoring USB_ROLE_NONE\n");
+		detach_legacy = true;
 	}
 out:
 	mutex_unlock(&port->vbus_lock);
+
+	if (program_legacy) {
+		bool is_dcp, is_cdp;
+		u32 target_ma;
+
+		mutex_lock(&psyche_smb5_lock);
+		if (!psyche_smb5_cp_mode) {
+			regmap_read(port->regmap, SMB5_USBIN_APSD_RESULT_STATUS, &apsd);
+			is_dcp = !!(apsd & (SMB5_APSD_DCP_BIT | SMB5_APSD_QC_2P0_BIT |
+					    SMB5_APSD_QC_3P0_BIT));
+			is_cdp = !!(apsd & SMB5_APSD_CDP_BIT);
+			target_ma = is_dcp ? 2000 : (is_cdp ? 1500 : 500);
+			psyche_smb5_saved_mv = 5000;
+			psyche_smb5_saved_ma = target_ma;
+			psyche_smb5_saved_pd = false;
+			psyche_smb5_program_locked(port, target_ma, 5000, false, false);
+			regmap_read(port->regmap, SMB5_DCDC_ICL_STATUS, &icl_eff);
+			mutex_unlock(&psyche_smb5_lock);
+			dev_info(port->dev,
+				 "psyche smb5 legacy cable: apsd=0x%02x -> icl_cfg=%umA eff=%umA\n",
+				 apsd, target_ma, icl_eff * SMB5_USBIN_ICL_STEP_MA);
+			psyche_usb_psy_set_vbus_state(true, 5000, target_ma, false, is_dcp);
+		} else {
+			mutex_unlock(&psyche_smb5_lock);
+		}
+	} else if (detach_legacy) {
+		mutex_lock(&psyche_smb5_lock);
+		psyche_smb5_detach_locked(port);
+		mutex_unlock(&psyche_smb5_lock);
+		psyche_usb_psy_set_vbus_state(false, 0, 0, false, false);
+	}
 }
 
 static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
@@ -715,6 +754,10 @@ static void psyche_smb5_init(struct pmic_typec_port *port)
 	else if (fcc > SMB5_FCC_MAX_SAFE_CODE)
 		regmap_write(port->regmap, SMB5_CHGR_FAST_CHARGE_CURRENT_CFG,
 			     SMB5_FCC_MAX_SAFE_CODE);
+	/* Program psyche cell design float voltage (4.48V, matching bq27z561 voltage-max-design) */
+	if (fv < SMB5_FV_4480MV_CODE)
+		regmap_write(port->regmap, SMB5_CHGR_FLOAT_VOLTAGE_CFG,
+			     SMB5_FV_4480MV_CODE);
 
 	vbus_on = !!(misc & TYPEC_VBUS_DETECT);
 	is_dcp = !!(apsd & (SMB5_APSD_DCP_BIT | SMB5_APSD_QC_2P0_BIT | SMB5_APSD_QC_3P0_BIT));

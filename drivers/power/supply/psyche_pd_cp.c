@@ -45,27 +45,27 @@ static const struct kernel_param_ops cp_enable_param_ops = {
 module_param_cb(enable, &cp_enable_param_ops, &cp_enable, 0644);
 MODULE_PARM_DESC(enable, "Enable PPS + Dual LN8000 direct charging (default: true)");
 
-static unsigned int cp_max_ibus_ma = 5500;
+static unsigned int cp_max_ibus_ma = 6100;
 module_param_named(max_ibus_ma, cp_max_ibus_ma, uint, 0644);
-MODULE_PARM_DESC(max_ibus_ma, "Maximum verified PPS input bus current in mA (default: 5500)");
+MODULE_PARM_DESC(max_ibus_ma, "Maximum verified PPS input bus current in mA (default: 6100)");
 
-static unsigned int cp_max_vbat_mv = 4450;
+static unsigned int cp_max_vbat_mv = 4520;
 module_param_named(max_vbat_mv, cp_max_vbat_mv, uint, 0644);
-MODULE_PARM_DESC(max_vbat_mv, "Charge pump CV ceiling voltage in mV (default: 4450)");
+MODULE_PARM_DESC(max_vbat_mv, "Charge pump FFC CV ceiling voltage in mV (default: 4520)");
 
 #define CP_MIN_VBAT_MV			3400
-#define CP_ENTRY_MAX_VBAT_MV		4390
+#define CP_ENTRY_MAX_VBAT_MV		4490
 #define CP_ENTRY_MAX_SOC		92
 #define CP_MIN_TBAT_DC			100	/* 10.0 C */
-#define CP_MAX_TBAT_DC			435	/* 43.5 C exit */
-#define CP_RECOVER_TBAT_DC		390	/* 39.0 C resume */
+#define CP_MAX_TBAT_DC			465	/* 46.5 C exit (stock warm JEITA 48 C) */
+#define CP_RECOVER_TBAT_DC		420	/* 42.0 C resume */
 #define CP_MAX_TDIE_DC			950	/* 95.0 C exit */
-#define CP_MAX_VBUS_MV			10800
+#define CP_MAX_VBUS_MV			11000
 #define CP_MIN_VBUS_MV			6000
-#define CP_UNVERIFIED_MAX_IBUS_MA	3000
-#define CP_SINGLE_CP_MAX_IBUS_MA	3100
+#define CP_UNVERIFIED_MAX_IBUS_MA	5000
+#define CP_SINGLE_CP_MAX_IBUS_MA	3200
 #define CP_SLAVE_ENABLE_IBUS_MA		1600
-#define CP_SLAVE_ENGAGE_MASTER_MA	1100
+#define CP_SLAVE_ENGAGE_MASTER_MA	1000
 #define CP_SLAVE_TAPER_IBUS_MA		400
 #define CP_TAPER_DONE_IBUS_MA		650
 #define CP_PPS_VOLT_STEP_MV		20
@@ -173,61 +173,64 @@ static void psyche_cp_compute_limits(struct psyche_pd_cp *cp,
 				     bool dual_cp, bool update_hyst,
 				     u32 *out_ibus_ma, u32 *out_ibat_ma)
 {
-	static const int step_up_mv[3] = { 4250, 4370, 4430 };
-	static const u32 step_ibat_ma[4] = { 11000, 8600, 6600, 5000 };
+	static const int step_up_mv[3] = { 4420, 4480, 4510 };
+	static const u32 step_ibat_ma[4] = { 12200, 9600, 7400, 5600 };
 	u32 max_ibus, ibus_therm, ibat_step, ibus_from_ibat;
 
 	if (caps->usbpd_verified)
-		max_ibus = min_t(u32, caps->best_apdo_max_ma, clamp_t(u32, cp_max_ibus_ma, 1500, 6100));
+		max_ibus = min_t(u32, caps->best_apdo_max_ma, clamp_t(u32, cp_max_ibus_ma, 1500, 6200));
 	else
 		max_ibus = min_t(u32, caps->best_apdo_max_ma, CP_UNVERIFIED_MAX_IBUS_MA);
 
 	if (!dual_cp)
 		max_ibus = min_t(u32, max_ibus, CP_SINGLE_CP_MAX_IBUS_MA);
 
-	/* Battery temperature derating with 1.5 C hysteresis (decicelsius) */
+	/* Battery temperature derating with 1.5 C hysteresis (decicelsius, aligned toward 48 C JEITA) */
 	if (update_hyst) {
-		if (tbat_dc >= 425)
+		if (tbat_dc >= 445)
 			cp->therm_level = max(cp->therm_level, 3);
-		else if (tbat_dc >= 405)
+		else if (tbat_dc >= 425)
 			cp->therm_level = max(cp->therm_level, 2);
-		else if (tbat_dc >= 380)
+		else if (tbat_dc >= 400)
 			cp->therm_level = max(cp->therm_level, 1);
 
-		if (cp->therm_level >= 3 && tbat_dc <= 410)
+		if (cp->therm_level >= 3 && tbat_dc <= 430)
 			cp->therm_level = 2;
-		if (cp->therm_level >= 2 && tbat_dc <= 390)
+		if (cp->therm_level >= 2 && tbat_dc <= 410)
 			cp->therm_level = 1;
-		if (cp->therm_level >= 1 && tbat_dc <= 365)
+		if (cp->therm_level >= 1 && tbat_dc <= 385)
 			cp->therm_level = 0;
 	}
 
 	if (tbat_dc < 150)
-		ibus_therm = 2200;
+		ibus_therm = 2400;
 	else if (cp->therm_level == 0)
 		ibus_therm = max_ibus;
 	else if (cp->therm_level == 1)
-		ibus_therm = dual_cp ? 3800 : 2800;
+		ibus_therm = dual_cp ? 4500 : 3000;
 	else if (cp->therm_level == 2)
-		ibus_therm = 2400;
+		ibus_therm = 3200;
 	else
-		ibus_therm = 1600;
+		ibus_therm = 2000;
 
 	/* LN8000 die temperature derating */
 	if (max_tdie_dc >= 880)
-		ibus_therm = min_t(u32, ibus_therm, 1800);
+		ibus_therm = min_t(u32, ibus_therm, 2000);
 	else if (max_tdie_dc >= 800)
-		ibus_therm = min_t(u32, ibus_therm, 2800);
+		ibus_therm = min_t(u32, ibus_therm, 3200);
 
 	/*
-	 * Monotonic step-charge progression within a CP session (with 3-tick
-	 * debounce) prevents ΔI * R_int terminal voltage rebound from causing
-	 * step ping-pong on aged high-impedance cells, while the continuous
-	 * 20 mV PPS CV loop enforces the vbat_ceil_mv safety cap smoothly.
+	 * Step-charge progression with hysteresis (3-tick debounce up, 120 mV
+	 * hysteresis down) avoids premature permanent lock-in to low current on
+	 * aged high-impedance cells while letting the smooth 20 mV PPS CV loop
+	 * enforce vbat_ceil_mv continuously.
 	 */
 	if (update_hyst) {
-		if (vbat_mv < 4050) {
+		if (vbat_mv < 4200) {
 			cp->step_idx = 0;
+			cp->step_debounce = 0;
+		} else if (cp->step_idx > 0 && vbat_mv < step_up_mv[cp->step_idx - 1] - 120) {
+			cp->step_idx--;
 			cp->step_debounce = 0;
 		} else if (cp->step_idx < 3 && vbat_mv >= step_up_mv[cp->step_idx]) {
 			if (++cp->step_debounce >= 3) {
@@ -241,9 +244,9 @@ static void psyche_cp_compute_limits(struct psyche_pd_cp *cp,
 
 	ibat_step = step_ibat_ma[clamp_t(int, cp->step_idx, 0, 3)];
 	if (!caps->usbpd_verified)
-		ibat_step = min_t(u32, ibat_step, 5600);
+		ibat_step = min_t(u32, ibat_step, 10000);
 	if (!dual_cp)
-		ibat_step = min_t(u32, ibat_step, 6000);
+		ibat_step = min_t(u32, ibat_step, 6200);
 
 	/* 2:1 charge pump: Ibat ~= 2 * Ibus - Isys (allow ~200mA bus headroom for system load) */
 	ibus_from_ibat = ibat_step / 2 + 200;
@@ -342,7 +345,7 @@ static void psyche_cp_sm_work(struct work_struct *work)
 	int vbat_mv = 0, ibat_ma = 0, tbat_dc = 300, soc = 50;
 	unsigned int next_ms = 500;
 	u32 target_ibus_ma = 0, target_ibat_ma = 0;
-	u32 vbat_ceil_mv = clamp_t(u32, cp_max_vbat_mv, 4200, 4460);
+	u32 vbat_ceil_mv = clamp_t(u32, cp_max_vbat_mv, 4200, 4540);
 	int ret;
 
 	mutex_lock(&cp->lock);
@@ -362,13 +365,15 @@ static void psyche_cp_sm_work(struct work_struct *work)
 		return;
 	}
 
-	/* If charger just upgraded from unverified to verified Xiaomi PPS, restart cleanly */
-	if (caps.usbpd_verified && !cp->was_verified && cp->state == CP_STATE_TUNE) {
-		dev_info(cp->dev, "Xiaomi PD verified mid-session, re-evaluating high-power APDO (%umV/%umA)\n",
-			 caps.best_apdo_max_mv, caps.best_apdo_max_ma);
+	/* If charger just upgraded from unverified to verified Xiaomi PPS, re-evaluate from ANY state */
+	if (caps.usbpd_verified && !cp->was_verified) {
+		dev_info(cp->dev, "Xiaomi PD verified mid-session (state=%s), re-evaluating high-power APDO (%umV/%umA)\n",
+			 cp_state_names[cp->state], caps.best_apdo_max_mv, caps.best_apdo_max_ma);
 		cp->was_verified = true;
 		cp->taper_done = false;
-		psyche_cp_move_state(cp, CP_STATE_EXIT);
+		if (cp->state == CP_STATE_TUNE || cp->state == CP_STATE_ENTRY_TUNE_VBUS ||
+		    cp->state == CP_STATE_ENTRY_ENABLE_CP)
+			psyche_cp_move_state(cp, CP_STATE_EXIT);
 	}
 
 	if (!psyche_cp_read_battery(cp, &vbat_mv, &ibat_ma, &tbat_dc, &soc)) {
@@ -388,7 +393,7 @@ static void psyche_cp_sm_work(struct work_struct *work)
 			break;
 		}
 		if (cp->taper_done) {
-			if (vbat_mv < 4200 && soc < 90)
+			if ((vbat_mv < 4250 && soc < 90) || (soc < 82 && vbat_mv < 4380))
 				cp->taper_done = false;
 			else {
 				next_ms = 3000;
@@ -434,16 +439,22 @@ static void psyche_cp_sm_work(struct work_struct *work)
 
 		/* Check entry safety bounds before touching SMB5 or PPS */
 		if (caps.best_apdo_max_mv < 9000 || caps.best_apdo_max_ma < 2000) {
-			dev_info(cp->dev, "APDO too weak (%u-%umV %umA), staying on SMB5\n",
+			dev_info(cp->dev, "APDO too weak (%u-%umV %umA), waiting on SMB5\n",
 				 caps.best_apdo_min_mv, caps.best_apdo_max_mv, caps.best_apdo_max_ma);
-			cp->taper_done = true;
 			psyche_cp_move_state(cp, CP_STATE_IDLE);
 			next_ms = 3000;
 			break;
 		}
-		if (vbat_mv < CP_MIN_VBAT_MV || vbat_mv >= CP_ENTRY_MAX_VBAT_MV ||
-		    soc >= CP_ENTRY_MAX_SOC) {
-			dev_info(cp->dev, "Vbat=%dmV SOC=%d%% outside CP entry range, staying on SMB5\n",
+		if (vbat_mv < CP_MIN_VBAT_MV) {
+			/* Low battery: wait for SMB5 pre-charge above 3.4V without latching taper_done */
+			dev_info(cp->dev, "Vbat=%dmV below CP min %dmV, waiting for SMB5 pre-charge\n",
+				 vbat_mv, CP_MIN_VBAT_MV);
+			psyche_cp_move_state(cp, CP_STATE_IDLE);
+			next_ms = 2000;
+			break;
+		}
+		if (soc >= CP_ENTRY_MAX_SOC || (vbat_mv >= CP_ENTRY_MAX_VBAT_MV && soc >= 85)) {
+			dev_info(cp->dev, "Vbat=%dmV SOC=%d%% near full, staying on SMB5 CV\n",
 				 vbat_mv, soc);
 			cp->taper_done = true;
 			psyche_cp_move_state(cp, CP_STATE_IDLE);
@@ -487,15 +498,24 @@ static void psyche_cp_sm_work(struct work_struct *work)
 		ln8000_psyche_set_adc_active(false, true);
 		if (ln8000_psyche_is_ready(true))
 			ln8000_psyche_set_adc_active(true, true);
-		msleep(20);
+		msleep(40);
 		ln8000_psyche_get_status(false, &m_st);
 
-		/* Compute initial PPS target slightly above 2 * Vbat */
+		/* Verify unloaded OCV is safely below CV ceiling before starting PPS */
 		{
 			int ref_vbat = m_st.vbat_mv > 3000 ? m_st.vbat_mv : vbat_mv;
 			u32 max_v = min_t(u32, caps.best_apdo_max_mv, CP_MAX_VBUS_MV);
 			u32 min_v = max_t(u32, caps.best_apdo_min_mv, CP_MIN_VBUS_MV);
 			bool has_slave = ln8000_psyche_is_ready(true);
+
+			if (ref_vbat >= (int)vbat_ceil_mv - 30) {
+				dev_info(cp->dev, "unloaded Vbat=%dmV already near ceiling %umV, staying on SMB5\n",
+					 ref_vbat, vbat_ceil_mv);
+				cp->taper_done = true;
+				psyche_cp_move_state(cp, CP_STATE_EXIT);
+				next_ms = 100;
+				break;
+			}
 
 			cp->step_idx = 0;
 			cp->step_debounce = 0;
@@ -709,7 +729,7 @@ static void psyche_cp_sm_work(struct work_struct *work)
 			if (!cp->slave_enabled && ln8000_psyche_is_ready(true) &&
 			    m_st.chg_en && m_st.ibus_ma >= CP_SLAVE_ENGAGE_MASTER_MA &&
 			    m_st.vbus_mv >= eff_vbat * 2 + 120 &&
-			    eff_vbat < (int)vbat_ceil_mv - 20 && soc < 88) {
+			    eff_vbat < (int)vbat_ceil_mv - 15 && soc < 90) {
 				u32 dual_ibus = 0, dual_ibat = 0;
 
 				psyche_cp_compute_limits(cp, &caps, eff_vbat, tbat_dc, max_tdie,
@@ -721,8 +741,12 @@ static void psyche_cp_sm_work(struct work_struct *work)
 					cp->slave_taper_cnt = 0;
 					target_ibus_ma = dual_ibus;
 					target_ibat_ma = dual_ibat;
-					dev_info(cp->dev, "engaged slave LN8000 (m_ibus=%dmA vbus=%dmV)\n",
-						 m_st.ibus_ma, m_st.vbus_mv);
+					/* Pre-bump Vbus to offset parallel current split droop */
+					cp->req_mv = min_t(u32, cp->req_mv + 60, max_v);
+					cp->req_ma = clamp_t(u32, dual_ibus, 1500, caps.best_apdo_max_ma);
+					psyche_cp_send_pps(cp, cp->req_mv, cp->req_ma, true);
+					dev_info(cp->dev, "engaged slave LN8000 (m_ibus=%dmA vbus=%dmV -> req=%umV/%umA)\n",
+						 m_st.ibus_ma, m_st.vbus_mv, cp->req_mv, cp->req_ma);
 				}
 			}
 		}
@@ -755,8 +779,16 @@ static void psyche_cp_sm_work(struct work_struct *work)
 		} else if (eff_vbat < (int)vbat_ceil_mv - 15 &&
 			   total_ibus < (int)target_ibus_ma - 100 &&
 			   eff_ibat < (int)target_ibat_ma - 200) {
-			u32 inc = ((int)target_ibus_ma - total_ibus > 800 &&
-				   eff_vbat < (int)vbat_ceil_mv - 80) ? 40 : 20;
+			u32 inc;
+
+			if ((int)target_ibus_ma - total_ibus > 1200 &&
+			    eff_vbat < (int)vbat_ceil_mv - 100)
+				inc = 80;
+			else if ((int)target_ibus_ma - total_ibus > 600 &&
+				 eff_vbat < (int)vbat_ceil_mv - 60)
+				inc = 40;
+			else
+				inc = 20;
 
 			cp->req_mv = min_t(u32, cp->req_mv + inc, max_v);
 		}
@@ -789,7 +821,8 @@ static void psyche_cp_sm_work(struct work_struct *work)
 				 max_tdie / 10, abs(max_tdie % 10));
 		}
 
-		next_ms = (eff_vbat >= vbat_ceil_mv - 80) ? 200 : 350;
+		next_ms = (eff_vbat >= vbat_ceil_mv - 80 ||
+			   (int)target_ibus_ma - total_ibus > 800) ? 200 : 350;
 		break;
 	}
 

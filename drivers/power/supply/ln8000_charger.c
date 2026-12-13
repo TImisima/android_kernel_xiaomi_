@@ -12,6 +12,7 @@
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -66,6 +67,7 @@ struct ln8000_info {
 	enum ln8000_opmode op_mode;
 	bool chg_en;
 	bool rcp_en;
+	unsigned long chg_en_jiffies;
 
 	/* Hardware status snapshot */
 	u8 sys_sts;
@@ -475,7 +477,8 @@ static int ln8000_read_status_locked(struct ln8000_info *info)
 		if (info->iin_uA > 400000) {
 			ln8000_enable_rcp(info, true);
 			dev_info(info->dev, "re-enabled RCP (iin=%dmA)\n", info->iin_uA / 1000);
-		} else if (info->iin_uA < 70000 && v_offset < 100000) {
+		} else if (info->iin_uA < 70000 && v_offset < 100000 &&
+			   time_after(jiffies, info->chg_en_jiffies + msecs_to_jiffies(600))) {
 			ln8000_change_opmode(info, LN8000_OPMODE_STANDBY);
 			ln8000_enable_rcp(info, true);
 			info->chg_en = false;
@@ -552,6 +555,8 @@ int ln8000_psyche_set_charging(bool slave, bool enable)
 		msleep(10);
 		ln8000_update_opmode(info);
 		info->chg_en = enable && (info->op_mode == LN8000_OPMODE_SWITCHING);
+		if (info->chg_en)
+			info->chg_en_jiffies = jiffies;
 		dev_info(info->dev, "set_charging(%d) -> chg_en=%d op_mode=%d\n",
 			 enable, info->chg_en, info->op_mode);
 	}
