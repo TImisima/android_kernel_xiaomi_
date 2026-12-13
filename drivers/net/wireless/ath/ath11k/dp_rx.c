@@ -8,6 +8,7 @@
 #include <linux/kernel.h>
 #include <linux/skbuff.h>
 #include <crypto/hash.h>
+#include <linux/if_ether.h>
 #include "core.h"
 #include "debug.h"
 #include "debugfs_htt_stats.h"
@@ -414,6 +415,16 @@ int ath11k_dp_rxbufs_replenish(struct ath11k_base *ab, int mac_id,
 
 	spin_unlock_bh(&srng->lock);
 
+	if (unlikely(num_remain > 0 && mac_id < ab->num_radios)) {
+		struct ath11k *ar = ab->pdevs[mac_id].ar;
+
+		if (ar && rx_ring == &ar->dp.rx_refill_buf_ring &&
+		    !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+		    !test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+			mod_timer(&ar->dp.rx_refill_retry,
+				  jiffies + msecs_to_jiffies(20));
+	}
+
 	return req_entries - num_remain;
 
 fail_idr_remove:
@@ -430,7 +441,32 @@ fail_free_skb:
 
 	spin_unlock_bh(&srng->lock);
 
+	if (unlikely(num_remain > 0 && mac_id < ab->num_radios)) {
+		struct ath11k *ar = ab->pdevs[mac_id].ar;
+
+		if (ar && rx_ring == &ar->dp.rx_refill_buf_ring &&
+		    !test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
+		    !test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+			mod_timer(&ar->dp.rx_refill_retry,
+				  jiffies + msecs_to_jiffies(20));
+	}
+
 	return req_entries - num_remain;
+}
+
+static void ath11k_dp_rx_refill_retry(struct timer_list *t)
+{
+	struct ath11k_pdev_dp *dp = timer_container_of(dp, t, rx_refill_retry);
+	struct ath11k *ar = container_of(dp, struct ath11k, dp);
+	struct ath11k_base *ab = ar->ab;
+
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	    test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+
+	ath11k_dp_rxbufs_replenish(ab, dp->mac_id, &dp->rx_refill_buf_ring,
+				   dp->rx_refill_buf_ring.bufs_max,
+				   ab->hw_params.hal_params->rx_buf_rbm);
 }
 
 static int ath11k_dp_rxdma_buf_ring_free(struct ath11k *ar,
@@ -462,6 +498,8 @@ static int ath11k_dp_rxdma_pdev_buf_free(struct ath11k *ar)
 	struct ath11k_base *ab = ar->ab;
 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
 	int i;
+
+	timer_delete_sync(&dp->rx_refill_retry);
 
 	ath11k_dp_rxdma_buf_ring_free(ar, rx_ring);
 
@@ -498,6 +536,8 @@ static int ath11k_dp_rxdma_pdev_buf_setup(struct ath11k *ar)
 	struct ath11k_base *ab = ar->ab;
 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
 	int i;
+
+	timer_setup(&dp->rx_refill_retry, ath11k_dp_rx_refill_retry, 0);
 
 	ath11k_dp_rxdma_ring_buf_setup(ar, rx_ring, HAL_RXDMA_BUF);
 
@@ -1448,49 +1488,56 @@ ath11k_update_per_peer_tx_stats(struct ath11k *ar,
 
 	sta = peer->sta;
 	arsta = ath11k_sta_to_arsta(sta);
-
-	memset(&arsta->txrate, 0, sizeof(arsta->txrate));
-
-	switch (flags) {
-	case WMI_RATE_PREAMBLE_OFDM:
-		arsta->txrate.legacy = rate;
-		break;
-	case WMI_RATE_PREAMBLE_CCK:
-		arsta->txrate.legacy = rate;
-		break;
-	case WMI_RATE_PREAMBLE_HT:
-		arsta->txrate.mcs = mcs + 8 * (nss - 1);
-		arsta->txrate.flags = RATE_INFO_FLAGS_MCS;
-		if (sgi)
-			arsta->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
-		break;
-	case WMI_RATE_PREAMBLE_VHT:
-		arsta->txrate.mcs = mcs;
-		arsta->txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
-		if (sgi)
-			arsta->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
-		break;
-	case WMI_RATE_PREAMBLE_HE:
-		arsta->txrate.mcs = mcs;
-		arsta->txrate.flags = RATE_INFO_FLAGS_HE_MCS;
-		arsta->txrate.he_dcm = dcm;
-		arsta->txrate.he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
-		arsta->txrate.he_ru_alloc = ath11k_mac_phy_he_ru_to_nl80211_he_ru_alloc
-						((user_rate->ru_end -
-						 user_rate->ru_start) + 1);
-		break;
-	}
-
-	arsta->txrate.nss = nss;
-
-	arsta->txrate.bw = ath11k_mac_bw_to_mac80211_bw(bw);
 	arsta->tx_duration += tx_duration;
-	memcpy(&arsta->last_txrate, &arsta->txrate, sizeof(struct rate_info));
 
-	/* PPDU stats reported for mgmt packet doesn't have valid tx bytes.
-	 * So skip peer stats update for mgmt packets.
+	/* PPDU stats reported for mgmt/non-QoS packets use basic legacy rates
+	 * and lack valid tx bytes; skip overwriting cached data txrate & stats.
 	 */
 	if (tid < HTT_PPDU_STATS_NON_QOS_TID) {
+		struct rate_info txrate = {};
+
+		switch (flags) {
+		case WMI_RATE_PREAMBLE_OFDM:
+			txrate.legacy = rate;
+			break;
+		case WMI_RATE_PREAMBLE_CCK:
+			txrate.legacy = rate;
+			break;
+		case WMI_RATE_PREAMBLE_HT:
+			txrate.mcs = mcs + 8 * (nss - 1);
+			txrate.flags = RATE_INFO_FLAGS_MCS;
+			if (sgi)
+				txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+			break;
+		case WMI_RATE_PREAMBLE_VHT:
+			txrate.mcs = mcs;
+			txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+			if (sgi)
+				txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+			break;
+		case WMI_RATE_PREAMBLE_HE:
+			txrate.mcs = mcs;
+			txrate.flags = RATE_INFO_FLAGS_HE_MCS;
+			txrate.he_dcm = dcm;
+			txrate.he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
+			txrate.he_ru_alloc = ath11k_mac_phy_he_ru_to_nl80211_he_ru_alloc
+							((user_rate->ru_end -
+							 user_rate->ru_start) + 1);
+			break;
+		}
+
+		txrate.nss = nss;
+		txrate.bw = ath11k_mac_bw_to_mac80211_bw(bw);
+
+		if (ath11k_rate_is_ht_vht_he(&txrate)) {
+			arsta->tx_legacy_streak = 0;
+			arsta->txrate = txrate;
+			arsta->last_txrate = txrate;
+		} else if (!ath11k_rate_is_ht_vht_he(&arsta->txrate) ||
+			   ++arsta->tx_legacy_streak >= ATH11K_LEGACY_RATE_HYSTERESIS) {
+			arsta->txrate = txrate;
+			arsta->last_txrate = txrate;
+		}
 		memset(peer_stats, 0, sizeof(*peer_stats));
 		peer_stats->succ_pkts = succ_pkts;
 		peer_stats->succ_bytes = succ_bytes;
@@ -2336,6 +2383,7 @@ static void ath11k_dp_rx_h_rate(struct ath11k *ar, struct hal_rx_desc *rx_desc,
 			ath11k_warn(ar->ab,
 				    "Received with invalid mcs in HT mode %d\n",
 				     rate_mcs);
+			rx_status->rate_idx = 0;
 			break;
 		}
 		rx_status->rate_idx = rate_mcs + (8 * (nss - 1));
@@ -2345,14 +2393,15 @@ static void ath11k_dp_rx_h_rate(struct ath11k *ar, struct hal_rx_desc *rx_desc,
 		break;
 	case RX_MSDU_START_PKT_TYPE_11AC:
 		rx_status->encoding = RX_ENC_VHT;
-		rx_status->rate_idx = rate_mcs;
+		rx_status->nss = nss ? nss : 1;
 		if (rate_mcs > ATH11K_VHT_MCS_MAX) {
 			ath11k_warn(ar->ab,
 				    "Received with invalid mcs in VHT mode %d\n",
 				     rate_mcs);
+			rx_status->rate_idx = 0;
 			break;
 		}
-		rx_status->nss = nss;
+		rx_status->rate_idx = rate_mcs;
 		if (sgi)
 			rx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
 		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
@@ -2361,15 +2410,16 @@ static void ath11k_dp_rx_h_rate(struct ath11k *ar, struct hal_rx_desc *rx_desc,
 			rx_status->enc_flags |= RX_ENC_FLAG_LDPC;
 		break;
 	case RX_MSDU_START_PKT_TYPE_11AX:
-		rx_status->rate_idx = rate_mcs;
+		rx_status->encoding = RX_ENC_HE;
+		rx_status->nss = nss ? nss : 1;
 		if (rate_mcs > ATH11K_HE_MCS_MAX) {
 			ath11k_warn(ar->ab,
 				    "Received with invalid mcs in HE mode %d\n",
 				    rate_mcs);
+			rx_status->rate_idx = 0;
 			break;
 		}
-		rx_status->encoding = RX_ENC_HE;
-		rx_status->nss = nss;
+		rx_status->rate_idx = rate_mcs;
 		rx_status->he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
 		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
 		break;
@@ -2423,6 +2473,83 @@ static void ath11k_dp_rx_h_ppdu(struct ath11k *ar, struct hal_rx_desc *rx_desc,
 	ath11k_dp_rx_h_rate(ar, rx_desc, rx_status);
 }
 
+static void ath11k_dp_rx_update_sta_rate(struct ath11k *ar,
+					 struct ath11k_sta *arsta,
+					 const struct sk_buff *msdu,
+					 const struct ieee80211_rx_status *status,
+					 u8 decap, bool is_mcbc, bool is_eapol)
+{
+	struct rate_info rxrate = {};
+	const u8 *data = msdu->data;
+	unsigned int len = msdu->len;
+
+	if (is_mcbc || is_eapol || (status->flag & RX_FLAG_ONLY_MONITOR))
+		return;
+
+	if (status->flag & RX_FLAG_RADIOTAP_HE) {
+		if (len < sizeof(struct ieee80211_radiotap_he))
+			return;
+		data += sizeof(struct ieee80211_radiotap_he);
+		len -= sizeof(struct ieee80211_radiotap_he);
+	}
+
+	if (ath11k_frame_is_rate_polluter(data, len,
+					  decap == DP_RX_DECAP_TYPE_ETHERNET2_DIX))
+		return;
+
+	switch (status->encoding) {
+	case RX_ENC_LEGACY: {
+		struct ieee80211_supported_band *sband;
+
+		if (status->band >= NUM_NL80211_BANDS)
+			return;
+		sband = &ar->mac.sbands[status->band];
+		if (status->rate_idx >= sband->n_bitrates)
+			return;
+		rxrate.legacy = sband->bitrates[status->rate_idx].bitrate;
+		rxrate.bw = status->bw;
+		break;
+	}
+	case RX_ENC_HT:
+		rxrate.mcs = status->rate_idx;
+		rxrate.flags = RATE_INFO_FLAGS_MCS;
+		if (status->enc_flags & RX_ENC_FLAG_SHORT_GI)
+			rxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		rxrate.bw = status->bw;
+		break;
+	case RX_ENC_VHT:
+		rxrate.mcs = status->rate_idx;
+		rxrate.nss = status->nss ? status->nss : 1;
+		rxrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+		if (status->enc_flags & RX_ENC_FLAG_SHORT_GI)
+			rxrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		rxrate.bw = status->bw;
+		break;
+	case RX_ENC_HE:
+		rxrate.mcs = status->rate_idx;
+		rxrate.nss = status->nss ? status->nss : 1;
+		rxrate.flags = RATE_INFO_FLAGS_HE_MCS;
+		rxrate.he_gi = status->he_gi;
+		rxrate.he_dcm = status->he_dcm;
+		rxrate.he_ru_alloc = status->he_ru;
+		rxrate.bw = status->bw;
+		break;
+	default:
+		return;
+	}
+
+	if (ath11k_rate_is_ht_vht_he(&rxrate)) {
+		arsta->rx_legacy_streak = 0;
+		arsta->rxrate = rxrate;
+		arsta->rxrate_valid = true;
+	} else if (!arsta->rxrate_valid ||
+		   !ath11k_rate_is_ht_vht_he(&arsta->rxrate) ||
+		   ++arsta->rx_legacy_streak >= ATH11K_LEGACY_RATE_HYSTERESIS) {
+		arsta->rxrate = rxrate;
+		arsta->rxrate_valid = true;
+	}
+}
+
 static void ath11k_dp_rx_deliver_msdu(struct ath11k *ar, struct napi_struct *napi,
 				      struct sk_buff *msdu,
 				      struct ieee80211_rx_status *status)
@@ -2454,8 +2581,12 @@ static void ath11k_dp_rx_deliver_msdu(struct ath11k *ar, struct napi_struct *nap
 
 	spin_lock_bh(&ar->ab->base_lock);
 	peer = ath11k_dp_rx_h_find_peer(ar->ab, msdu);
-	if (peer && peer->sta)
+	if (peer && peer->sta) {
 		pubsta = peer->sta;
+		ath11k_dp_rx_update_sta_rate(ar, ath11k_sta_to_arsta(pubsta),
+					     msdu, status, decap, is_mcbc,
+					     is_eapol);
+	}
 	spin_unlock_bh(&ar->ab->base_lock);
 
 	ath11k_dbg(ar->ab, ATH11K_DBG_DATA,

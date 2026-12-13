@@ -623,11 +623,15 @@ static void ath11k_pci_aspm_disable(struct ath11k_pci *ab_pci)
 
 static void ath11k_pci_aspm_restore(struct ath11k_pci *ab_pci)
 {
-	if (test_and_clear_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags))
+	if (test_and_clear_bit(ATH11K_PCI_ASPM_RESTORE, &ab_pci->flags)) {
+		u16 aspm = ab_pci->link_ctl & PCI_EXP_LNKCTL_ASPMC;
+
+		if (ab_pci->ab->hw_rev == ATH11K_HW_QCA6390_HW20)
+			aspm &= ~PCI_EXP_LNKCTL_ASPM_L0S;
+
 		pcie_capability_clear_and_set_word(ab_pci->pdev, PCI_EXP_LNKCTL,
-						   PCI_EXP_LNKCTL_ASPMC,
-						   ab_pci->link_ctl &
-						   PCI_EXP_LNKCTL_ASPMC);
+						   PCI_EXP_LNKCTL_ASPMC, aspm);
+	}
 }
 
 #ifdef CONFIG_DEV_COREDUMP
@@ -1004,6 +1008,7 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
 		switch (soc_hw_version_major) {
 		case 2:
 			ab->hw_rev = ATH11K_HW_QCA6390_HW20;
+			pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S);
 			break;
 		default:
 			dev_err(&pdev->dev, "Unsupported QCA6390 SOC hardware version: %d %d\n",

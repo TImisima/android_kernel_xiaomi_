@@ -1240,6 +1240,8 @@ static int ath11k_mac_vif_setup_ps(struct ath11k_vif *arvif)
 			/* firmware doesn't like 0 */
 			timeout = ieee80211_tu_to_usec(vif->bss_conf.beacon_int) / 1000;
 		}
+		if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20 && timeout < 200)
+			timeout = 200;
 
 		ret = ath11k_wmi_set_sta_ps_param(ar, arvif->vdev_id, param,
 						  timeout);
@@ -3197,6 +3199,11 @@ static void ath11k_bss_assoc(struct ieee80211_hw *hw,
 		ath11k_warn(ar->ab, "failed to set vdev %d dtim policy: %d\n",
 			    arvif->vdev_id, ret);
 
+	if (ar->ab->hw_rev == ATH11K_HW_QCA6390_HW20)
+		ath11k_mac_vif_set_keepalive(arvif,
+					     WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+					     30);
+
 	ath11k_mac_11d_scan_stop_all(ar->ab);
 }
 
@@ -3724,8 +3731,12 @@ static void ath11k_mac_op_bss_info_changed(struct ieee80211_hw *hw,
 		else
 			rateidx = ffs(vif->bss_conf.basic_rates) - 1;
 
-		if (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_5G_CAP)
+		if (band != NL80211_BAND_2GHZ)
 			rateidx += ATH11K_MAC_FIRST_OFDM_RATE_IDX;
+
+		if (rateidx < 0 || rateidx >= ARRAY_SIZE(ath11k_legacy_rates))
+			rateidx = (band != NL80211_BAND_2GHZ) ?
+				  ATH11K_MAC_FIRST_OFDM_RATE_IDX : 0;
 
 		bitrate = ath11k_legacy_rates[rateidx].bitrate;
 		hw_value = ath11k_legacy_rates[rateidx].hw_value;
@@ -9171,6 +9182,7 @@ static void ath11k_mac_op_sta_statistics(struct ieee80211_hw *hw,
 	sinfo->tx_duration = arsta->tx_duration;
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
 
+	spin_lock_bh(&ar->ab->base_lock);
 	if (arsta->txrate.legacy || arsta->txrate.nss) {
 		if (arsta->txrate.legacy) {
 			sinfo->txrate.legacy = arsta->txrate.legacy;
@@ -9185,6 +9197,13 @@ static void ath11k_mac_op_sta_statistics(struct ieee80211_hw *hw,
 		sinfo->txrate.flags = arsta->txrate.flags;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 	}
+	if (arsta->rxrate_valid) {
+		sinfo->rxrate = arsta->rxrate;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+	}
+	sinfo->tx_retries = arsta->tx_retries;
+	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+	spin_unlock_bh(&ar->ab->base_lock);
 
 	ath11k_mac_put_chain_rssi(sinfo, arsta, "ppdu", false);
 

@@ -5,6 +5,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/if_ether.h>
 #include "core.h"
 #include "dp_tx.h"
 #include "debug.h"
@@ -463,6 +464,9 @@ void ath11k_dp_tx_update_txcompl(struct ath11k *ar, struct hal_tx_status *ts)
 	u8 mcs, rate_idx = 0, ofdma;
 	int ret;
 
+	if (!(ts->rate_stats & HAL_TX_RATE_STATS_INFO0_VALID))
+		return;
+
 	spin_lock_bh(&ab->base_lock);
 	peer = ath11k_peer_find_by_id(ab, ts->peer_id);
 	if (!peer || !peer->sta) {
@@ -474,71 +478,84 @@ void ath11k_dp_tx_update_txcompl(struct ath11k *ar, struct hal_tx_status *ts)
 	sta = peer->sta;
 	arsta = ath11k_sta_to_arsta(sta);
 
-	memset(&arsta->txrate, 0, sizeof(arsta->txrate));
-	pkt_type = FIELD_GET(HAL_TX_RATE_STATS_INFO0_PKT_TYPE,
-			     ts->rate_stats);
-	mcs = FIELD_GET(HAL_TX_RATE_STATS_INFO0_MCS,
-			ts->rate_stats);
-	sgi = FIELD_GET(HAL_TX_RATE_STATS_INFO0_SGI,
-			ts->rate_stats);
-	bw = FIELD_GET(HAL_TX_RATE_STATS_INFO0_BW, ts->rate_stats);
-	ru_tones = FIELD_GET(HAL_TX_RATE_STATS_INFO0_TONES_IN_RU, ts->rate_stats);
-	ofdma = FIELD_GET(HAL_TX_RATE_STATS_INFO0_OFDMA_TX, ts->rate_stats);
+	{
+		struct rate_info txrate = {};
 
-	/* This is to prefer choose the real NSS value arsta->last_txrate.nss,
-	 * if it is invalid, then choose the NSS value while assoc.
-	 */
-	if (arsta->last_txrate.nss)
-		arsta->txrate.nss = arsta->last_txrate.nss;
-	else
-		arsta->txrate.nss = arsta->peer_nss;
+		pkt_type = FIELD_GET(HAL_TX_RATE_STATS_INFO0_PKT_TYPE,
+				     ts->rate_stats);
+		mcs = FIELD_GET(HAL_TX_RATE_STATS_INFO0_MCS,
+				ts->rate_stats);
+		sgi = FIELD_GET(HAL_TX_RATE_STATS_INFO0_SGI,
+				ts->rate_stats);
+		bw = FIELD_GET(HAL_TX_RATE_STATS_INFO0_BW, ts->rate_stats);
+		ru_tones = FIELD_GET(HAL_TX_RATE_STATS_INFO0_TONES_IN_RU, ts->rate_stats);
+		ofdma = FIELD_GET(HAL_TX_RATE_STATS_INFO0_OFDMA_TX, ts->rate_stats);
 
-	if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11A ||
-	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11B) {
-		ret = ath11k_mac_hw_ratecode_to_legacy_rate(mcs,
-							    pkt_type,
-							    &rate_idx,
-							    &rate);
-		if (ret < 0)
-			goto err_out;
-		arsta->txrate.legacy = rate;
-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N) {
-		if (mcs > 7) {
-			ath11k_warn(ab, "Invalid HT mcs index %d\n", mcs);
+		/* Prefer real NSS from arsta->last_txrate.nss; fall back to assoc peer_nss */
+		if (arsta->last_txrate.nss)
+			txrate.nss = arsta->last_txrate.nss;
+		else
+			txrate.nss = arsta->peer_nss;
+
+		if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11A ||
+		    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11B) {
+			ret = ath11k_mac_hw_ratecode_to_legacy_rate(mcs,
+								    pkt_type,
+								    &rate_idx,
+								    &rate);
+			if (ret < 0)
+				goto err_out;
+			txrate.legacy = rate;
+		} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N) {
+			if (mcs > 7) {
+				ath11k_warn(ab, "Invalid HT mcs index %d\n", mcs);
+				goto err_out;
+			}
+
+			if (txrate.nss != 0)
+				txrate.mcs = mcs + 8 * (txrate.nss - 1);
+			txrate.flags = RATE_INFO_FLAGS_MCS;
+			if (sgi)
+				txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AC) {
+			if (mcs > 9) {
+				ath11k_warn(ab, "Invalid VHT mcs index %d\n", mcs);
+				goto err_out;
+			}
+
+			txrate.mcs = mcs;
+			txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
+			if (sgi)
+				txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+		} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX) {
+			if (mcs > 11) {
+				ath11k_warn(ab, "Invalid HE mcs index %d\n", mcs);
+				goto err_out;
+			}
+
+			txrate.mcs = mcs;
+			txrate.flags = RATE_INFO_FLAGS_HE_MCS;
+			txrate.he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
+		} else {
 			goto err_out;
 		}
 
-		if (arsta->txrate.nss != 0)
-			arsta->txrate.mcs = mcs + 8 * (arsta->txrate.nss - 1);
-		arsta->txrate.flags = RATE_INFO_FLAGS_MCS;
-		if (sgi)
-			arsta->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AC) {
-		if (mcs > 9) {
-			ath11k_warn(ab, "Invalid VHT mcs index %d\n", mcs);
-			goto err_out;
+		txrate.bw = ath11k_mac_bw_to_mac80211_bw(bw);
+		if (ofdma && pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX) {
+			txrate.bw = RATE_INFO_BW_HE_RU;
+			txrate.he_ru_alloc =
+				ath11k_mac_he_ru_tones_to_nl80211_he_ru_alloc(ru_tones);
 		}
 
-		arsta->txrate.mcs = mcs;
-		arsta->txrate.flags = RATE_INFO_FLAGS_VHT_MCS;
-		if (sgi)
-			arsta->txrate.flags |= RATE_INFO_FLAGS_SHORT_GI;
-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX) {
-		if (mcs > 11) {
-			ath11k_warn(ab, "Invalid HE mcs index %d\n", mcs);
-			goto err_out;
+		if (ath11k_rate_is_ht_vht_he(&txrate)) {
+			arsta->tx_legacy_streak = 0;
+			arsta->txrate = txrate;
+			arsta->last_txrate = txrate;
+		} else if (!ath11k_rate_is_ht_vht_he(&arsta->txrate) ||
+			   ++arsta->tx_legacy_streak >= ATH11K_LEGACY_RATE_HYSTERESIS) {
+			arsta->txrate = txrate;
+			arsta->last_txrate = txrate;
 		}
-
-		arsta->txrate.mcs = mcs;
-		arsta->txrate.flags = RATE_INFO_FLAGS_HE_MCS;
-		arsta->txrate.he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
-	}
-
-	arsta->txrate.bw = ath11k_mac_bw_to_mac80211_bw(bw);
-	if (ofdma && pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX) {
-		arsta->txrate.bw = RATE_INFO_BW_HE_RU;
-		arsta->txrate.he_ru_alloc =
-			ath11k_mac_he_ru_tones_to_nl80211_he_ru_alloc(ru_tones);
 	}
 
 	if (ath11k_debugfs_is_extd_tx_stats_enabled(ar))
@@ -546,6 +563,23 @@ void ath11k_dp_tx_update_txcompl(struct ath11k *ar, struct hal_tx_status *ts)
 
 err_out:
 	spin_unlock_bh(&ab->base_lock);
+}
+
+static bool ath11k_dp_tx_should_update_rate(const struct sk_buff *msdu,
+					    const struct ath11k_skb_cb *skb_cb,
+					    const struct ieee80211_tx_info *info,
+					    const struct hal_tx_status *ts)
+{
+	bool is_eth = !!(skb_cb->flags & ATH11K_SKB_HW_80211_ENCAP);
+
+	if (ts->status != HAL_WBM_TQM_REL_REASON_FRAME_ACKED ||
+	    !(ts->rate_stats & HAL_TX_RATE_STATS_INFO0_VALID))
+		return false;
+
+	if (!is_eth && (info->flags & IEEE80211_TX_CTL_NO_ACK))
+		return false;
+
+	return !ath11k_frame_is_rate_polluter(msdu->data, msdu->len, is_eth);
 }
 
 static void ath11k_dp_tx_complete_msdu(struct ath11k *ar,
@@ -604,6 +638,9 @@ static void ath11k_dp_tx_complete_msdu(struct ath11k *ar,
 
 	if (unlikely(ath11k_debugfs_is_extd_tx_stats_enabled(ar)) ||
 	    ab->hw_params.single_pdev_only) {
+		bool update_rate = ath11k_dp_tx_should_update_rate(msdu, skb_cb,
+								   info, ts);
+
 		if (ts->flags & HAL_TX_STATUS_FLAGS_FIRST_MSDU) {
 			if (ar->last_ppdu_id == 0) {
 				ar->last_ppdu_id = ts->ppdu_id;
@@ -611,12 +648,14 @@ static void ath11k_dp_tx_complete_msdu(struct ath11k *ar,
 				   ar->cached_ppdu_id == ar->last_ppdu_id) {
 				ar->cached_ppdu_id = ar->last_ppdu_id;
 				ar->cached_stats.is_ampdu = true;
-				ath11k_dp_tx_update_txcompl(ar, ts);
+				if (update_rate)
+					ath11k_dp_tx_update_txcompl(ar, ts);
 				memset(&ar->cached_stats, 0,
 				       sizeof(struct ath11k_per_peer_tx_stats));
 			} else {
 				ar->cached_stats.is_ampdu = false;
-				ath11k_dp_tx_update_txcompl(ar, ts);
+				if (update_rate)
+					ath11k_dp_tx_update_txcompl(ar, ts);
 				memset(&ar->cached_stats, 0,
 				       sizeof(struct ath11k_per_peer_tx_stats));
 			}
@@ -637,13 +676,15 @@ static void ath11k_dp_tx_complete_msdu(struct ath11k *ar,
 		return;
 	}
 	arsta = ath11k_sta_to_arsta(peer->sta);
+	if (ts->try_cnt > 1)
+		arsta->tx_retries += ts->try_cnt - 1;
 	status.sta = peer->sta;
 	status.skb = msdu;
 	status.info = info;
 	rate = arsta->last_txrate;
 
 	status_rate.rate_idx = rate;
-	status_rate.try_count = 1;
+	status_rate.try_count = ts->try_cnt ? ts->try_cnt : 1;
 
 	status.rates = &status_rate;
 	status.n_rates = 1;

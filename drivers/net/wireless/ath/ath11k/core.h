@@ -11,6 +11,8 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/bitfield.h>
+#include <linux/etherdevice.h>
+#include <linux/if_ether.h>
 #include <linux/dmi.h>
 #include <linux/ctype.h>
 #include <linux/rhashtable.h>
@@ -571,7 +573,86 @@ struct ath11k_sta {
 	bool peer_current_ps_valid;
 
 	u32 bw_prev;
+	struct rate_info rxrate;
+	bool rxrate_valid;
+	u8 tx_legacy_streak;
+	u8 rx_legacy_streak;
+	u32 tx_retries;
 };
+
+#define ATH11K_LEGACY_RATE_HYSTERESIS 8
+
+static inline bool ath11k_rate_is_ht_vht_he(const struct rate_info *r)
+{
+	return !!(r->flags & (RATE_INFO_FLAGS_MCS |
+			      RATE_INFO_FLAGS_VHT_MCS |
+			      RATE_INFO_FLAGS_HE_MCS));
+}
+
+static inline bool ath11k_frame_is_rate_polluter(const u8 *data,
+						 unsigned int len,
+						 bool is_eth)
+{
+	static const u8 rfc1042_snap[6] = {
+		0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00
+	};
+	__be16 proto;
+	const u8 *payload;
+	unsigned int plen;
+
+	if (is_eth) {
+		const struct ethhdr *eth;
+
+		if (len < ETH_HLEN)
+			return true;
+		eth = (const struct ethhdr *)data;
+		if (is_multicast_ether_addr(eth->h_dest))
+			return true;
+		proto = eth->h_proto;
+		payload = data + ETH_HLEN;
+		plen = len - ETH_HLEN;
+	} else {
+		const struct ieee80211_hdr *hdr;
+		unsigned int off;
+
+		if (len < sizeof(struct ieee80211_hdr_3addr))
+			return true;
+		hdr = (const struct ieee80211_hdr *)data;
+		if (!ieee80211_is_data_present(hdr->frame_control) ||
+		    is_multicast_ether_addr(hdr->addr1))
+			return true;
+		off = ieee80211_hdrlen(hdr->frame_control);
+		if (off + 8 <= len && !memcmp(data + off, rfc1042_snap, 6)) {
+			proto = cpu_to_be16(((u16)data[off + 6] << 8) | data[off + 7]);
+			payload = data + off + 8;
+			plen = len - (off + 8);
+		} else if (ieee80211_has_protected(hdr->frame_control) &&
+			   off + 16 <= len &&
+			   !memcmp(data + off + 8, rfc1042_snap, 6)) {
+			proto = cpu_to_be16(((u16)data[off + 14] << 8) | data[off + 15]);
+			payload = data + off + 16;
+			plen = len - (off + 16);
+		} else {
+			return false;
+		}
+	}
+
+	if (proto == htons(ETH_P_ARP) || proto == htons(ETH_P_PAE))
+		return true;
+
+	if (proto == htons(ETH_P_IP) && plen >= 20) {
+		if ((payload[16] & 0xf0) == 0xe0 ||
+		    (payload[16] == 0xff && payload[17] == 0xff &&
+		     payload[18] == 0xff && payload[19] == 0xff))
+			return true;
+	} else if (proto == htons(ETH_P_IPV6) && plen >= 40) {
+		/* Filter IPv6 multicast (incl. M2U-converted NS) and ICMPv6 */
+		if (payload[24] == 0xff || payload[6] == 58)
+			return true;
+	}
+
+	return false;
+}
 
 #define ATH11K_MIN_5G_FREQ 4150
 #define ATH11K_MIN_6G_FREQ 5925

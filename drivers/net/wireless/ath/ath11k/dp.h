@@ -184,6 +184,7 @@ struct ath11k_pdev_dp {
 	struct dp_rxdma_ring rx_mon_status_refill_ring[MAX_RXDMA_PER_PDEV];
 	struct ieee80211_rx_status rx_status;
 	struct ath11k_mon_data mon_data;
+	struct timer_list rx_refill_retry;
 };
 
 #define DP_NUM_CLIENTS_MAX 64
