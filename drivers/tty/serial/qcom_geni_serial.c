@@ -141,7 +141,7 @@ struct qcom_geni_serial_port {
 	bool cts_rts_swap;
 	bool suspended_clks_off;
 	bool psyche_bt, diag_off;
-	int diag_opp_ret, diag_se_ret;
+	int diag_opp_ret, diag_se_ret, diag_icc_ret;
 
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
@@ -1634,7 +1634,9 @@ static int geni_serial_resources_off(struct uart_port *uport)
 	if (ret)
 		return ret;
 
-	geni_icc_disable(&port->se);
+	ret = geni_icc_disable(&port->se);
+	if (port->psyche_bt)
+		port->diag_icc_ret = ret;
 
 	return 0;
 }
@@ -1911,10 +1913,11 @@ static int qcom_geni_serial_suspend(struct device *dev)
 
 		port->diag_off = false;
 		port->diag_opp_ret = port->diag_se_ret = -ENODATA;
+		port->diag_icc_ret = -ENODATA;
 		ret = uart_suspend_port(private_data->drv, uport);
-		dev_info(dev, "psyche_bt suspend=%d wake=%u irq=%d off_called=%u opp0=%d se_off=%d\n",
+		dev_info(dev, "psyche_bt suspend=%d wake=%u irq=%d off_called=%u opp0=%d se_off=%d icc_off=%d\n",
 			 ret, device_may_wakeup(dev), port->wakeup_irq, port->diag_off,
-			 port->diag_opp_ret, port->diag_se_ret);
+			 port->diag_opp_ret, port->diag_se_ret, port->diag_icc_ret);
 		return ret;
 	}
 	return uart_suspend_port(private_data->drv, uport);

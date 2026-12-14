@@ -4729,6 +4729,40 @@ static const struct phy_ops qmp_pcie_phy_ops = {
 	.owner		= THIS_MODULE,
 };
 
+#if IS_BUILTIN(CONFIG_PCIE_QCOM) && IS_BUILTIN(CONFIG_PHY_QCOM_QMP_PCIE) && \
+	IS_BUILTIN(CONFIG_RPMSG) && defined(CONFIG_PM_SLEEP)
+int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out);
+
+/* Called only by the built-in RC during noirq with the PHY still powered. */
+int psyche_qmp_drv_clocks(struct phy *phy, struct clk_bulk_data *out)
+{
+	static const char * const ids[] = { "refgen", "aux", "cfg_ahb" };
+	struct qmp_pcie *qmp;
+	unsigned int i, j;
+
+	if (!phy || phy->ops != &qmp_pcie_phy_ops || phy->power_count != 1)
+		return -EINVAL;
+
+	qmp = phy_get_drvdata(phy);
+	if (strcmp(dev_name(qmp->dev), "1c16000.phy") ||
+	    !of_device_is_compatible(qmp->dev->of_node, "qcom,sm8250-qmp-modem-pcie-phy") ||
+	    !qmp->pipe_clks[0].clk)
+		return -ENODEV;
+
+	/* SM8250 calls the shared PHY_AUX input "aux". Leave MDM_CLKREF on. */
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		for (j = 0; j < ARRAY_SIZE(qmp_pciephy_clk_l); j++)
+			if (!strcmp(qmp->clks[j].id, ids[i]))
+				break;
+		if (j == ARRAY_SIZE(qmp_pciephy_clk_l) || !qmp->clks[j].clk)
+			return -ENOENT;
+		out[i] = qmp->clks[j];
+	}
+	out[i] = qmp->pipe_clks[0];
+	return 0;
+}
+#endif
+
 static int qmp_pcie_vreg_init(struct qmp_pcie *qmp)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;

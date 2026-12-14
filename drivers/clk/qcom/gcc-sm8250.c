@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -21,6 +22,7 @@
 #include "common.h"
 #include "gdsc.h"
 #include "reset.h"
+#include "../../soc/qcom/psyche-rpmh.h"
 
 enum {
 	P_BI_TCXO,
@@ -3630,6 +3632,82 @@ static const struct of_device_id gcc_sm8250_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_sm8250_match_table);
 
+static struct regmap *psyche_gcc_map;
+
+#define PCIE0_PWR_ON		BIT(31)
+#define PCIE0_RETAIN_FF		BIT(11)
+#define PCIE0_SW_COLLAPSE	BIT(0)
+
+/*
+ * Only called with the psyche Wi-Fi host offline in system noirq.
+ * The normal RET_ON genpd disable leaves the register untouched and
+ * genpd enable may already have cleared SW_COLLAPSE on the way back.
+ */
+int psyche_pcie0_gdsc(bool collapse, u32 *raw)
+{
+	struct regmap *map = READ_ONCE(psyche_gcc_map);
+	unsigned int reg = pcie_0_gdsc.gdscr;
+	u32 mask = PCIE0_SW_COLLAPSE | PCIE0_PWR_ON;
+	u32 expected = PCIE0_PWR_ON;
+	int ret;
+
+	if (!map)
+		return -ENODEV;
+
+	if (collapse) {
+		/* Latch retention while the logic is still powered. */
+		ret = regmap_update_bits(map, reg, PCIE0_RETAIN_FF, PCIE0_RETAIN_FF);
+		if (ret)
+			return ret;
+
+		ret = regmap_read(map, reg, raw);
+		if (ret)
+			return ret;
+		mask |= PCIE0_RETAIN_FF;
+		if ((*raw & mask) != (PCIE0_PWR_ON | PCIE0_RETAIN_FF))
+			return -EIO;
+
+		expected = PCIE0_SW_COLLAPSE | PCIE0_RETAIN_FF;
+	}
+
+	ret = regmap_update_bits(map, reg, PCIE0_SW_COLLAPSE,
+				 collapse ? PCIE0_SW_COLLAPSE : 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_read_poll_timeout_atomic(map, reg, *raw,
+					      (*raw & mask) == expected, 1, 2000);
+	/* Match the post-power-on settling time in gdsc_enable(). */
+	if (!ret && !collapse)
+		udelay(1);
+
+	return ret;
+}
+
+void psyche_gcc_read(struct psyche_gdsc *snapshot)
+{
+	static const struct gdsc * const domains[] = {
+		&ufs_phy_gdsc, &pcie_0_gdsc, &pcie_2_gdsc, &usb30_prim_gdsc,
+		&hlos1_vote_mmnoc_mmu_tbu_sf1_gdsc, &hlos1_vote_mmnoc_mmu_tbu_sf0_gdsc,
+		&hlos1_vote_mmnoc_mmu_tbu_hf1_gdsc, &hlos1_vote_mmnoc_mmu_tbu_hf0_gdsc,
+	};
+	struct regmap *map = READ_ONCE(psyche_gcc_map);
+	unsigned int i;
+
+	/* qcom_cc_map uses unclocked MMIO with fast_io and no register cache. */
+	BUILD_BUG_ON(ARRAY_SIZE(domains) != ARRAY_SIZE(snapshot->raw));
+	if (!map || IS_ENABLED(CONFIG_PREEMPT_RT) || !gcc_sm8250_regmap_config.fast_io)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(domains); i++) {
+		if (regmap_read(map, domains[i]->gdscr, &snapshot->raw[i]))
+			continue;
+		snapshot->valid |= BIT(i);
+		if (snapshot->raw[i] & BIT(31))
+			snapshot->on |= BIT(i);
+	}
+}
+
 static int gcc_sm8250_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
@@ -3725,11 +3803,20 @@ static int gcc_sm8250_probe(struct platform_device *pdev)
 		}
 	}
 
-	return qcom_cc_really_probe(&pdev->dev, &gcc_sm8250_desc, regmap);
+	ret = qcom_cc_really_probe(&pdev->dev, &gcc_sm8250_desc, regmap);
+	if (!ret && of_machine_is_compatible("xiaomi,psyche"))
+		WRITE_ONCE(psyche_gcc_map, regmap);
+	return ret;
+}
+
+static void gcc_sm8250_remove(struct platform_device *pdev)
+{
+	WRITE_ONCE(psyche_gcc_map, NULL);
 }
 
 static struct platform_driver gcc_sm8250_driver = {
 	.probe = gcc_sm8250_probe,
+	.remove = gcc_sm8250_remove,
 	.driver = {
 		.name = "gcc-sm8250",
 		.of_match_table = gcc_sm8250_match_table,

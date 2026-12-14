@@ -34,6 +34,7 @@
 #include "cpuidle-psci.h"
 #include "dt_idle_states.h"
 #include "dt_idle_genpd.h"
+#include "../soc/qcom/psyche-rpmh.h"
 
 struct psci_cpuidle_data {
 	u32 *psci_states;
@@ -95,6 +96,7 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 	u32 *states = data->psci_states;
 	struct device *pd_dev = data->dev;
 	struct psci_cpuidle_domain_state *ds;
+	struct psyche_exec *attempt = NULL;
 	u32 state = states[idx];
 	int ret;
 
@@ -118,7 +120,13 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 		atomic_inc(state == PSYCHE_CLUSTER_SLEEP ? &psyche_selected : &psyche_cpu_only);
 
 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
-	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
+	if (IS_BUILTIN(CONFIG_QCOM_RPMH) && s2idle && psyche_psci_diag &&
+	    state == PSYCHE_CLUSTER_SLEEP)
+		attempt = psyche_exec_begin(dev->cpu);
+	ret = psci_cpu_suspend_enter(state);
+	if (IS_BUILTIN(CONFIG_QCOM_RPMH) && attempt)
+		psyche_exec_end(attempt, ret);
+	ret = ret ? -1 : idx;
 	trace_psci_domain_idle_exit(dev->cpu, state, s2idle);
 	if (s2idle && psyche_psci_diag && state == PSYCHE_CLUSTER_SLEEP)
 		atomic_inc(ret < 0 ? &psyche_reject : &psyche_enter);
