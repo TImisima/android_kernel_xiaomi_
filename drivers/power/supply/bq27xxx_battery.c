@@ -1946,6 +1946,20 @@ static inline void psyche_usb_psy_set_fg_charging(bool charging) {}
 static inline bool psyche_usb_psy_is_udc_online(void) { return false; }
 #endif
 
+/* The built-in PM8150B Type-C driver overrides these on psyche. */
+int psyche_smb5_set_input_suspend(bool suspend);
+int psyche_smb5_get_input_suspend(void);
+
+int __weak psyche_smb5_set_input_suspend(bool suspend)
+{
+	return -EOPNOTSUPP;
+}
+
+int __weak psyche_smb5_get_input_suspend(void)
+{
+	return -EOPNOTSUPP;
+}
+
 static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
@@ -1970,9 +1984,13 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 		bool fg_chg = cache.flags >= 0 &&
 			      (status.intval == POWER_SUPPLY_STATUS_CHARGING ||
 			       status.intval == POWER_SUPPLY_STATUS_FULL);
-		psyche_usb_psy_set_fg_charging(fg_chg);
-		if (psyche_usb_psy_is_udc_online() &&
-		    status.intval == POWER_SUPPLY_STATUS_DISCHARGING) {
+		bool suspended = psyche_smb5_get_input_suspend() == 1;
+
+		psyche_usb_psy_set_fg_charging(fg_chg && !suspended);
+		if (suspended)
+			status.intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (psyche_usb_psy_is_udc_online() &&
+			 status.intval == POWER_SUPPLY_STATUS_DISCHARGING) {
 			status.intval = (cache.capacity >= 100) ?
 					POWER_SUPPLY_STATUS_FULL :
 					POWER_SUPPLY_STATUS_CHARGING;
@@ -2184,8 +2202,11 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = bq27xxx_battery_current_and_status(di, NULL, val, NULL);
 		if (!ret && of_machine_is_compatible("xiaomi,psyche") &&
-		    psyche_usb_psy_is_udc_online() &&
-		    val->intval == POWER_SUPPLY_STATUS_DISCHARGING) {
+		    psyche_smb5_get_input_suspend() == 1) {
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		} else if (!ret && of_machine_is_compatible("xiaomi,psyche") &&
+			   psyche_usb_psy_is_udc_online() &&
+			   val->intval == POWER_SUPPLY_STATUS_DISCHARGING) {
 			val->intval = (di->cache.capacity >= 100) ?
 				      POWER_SUPPLY_STATUS_FULL :
 				      POWER_SUPPLY_STATUS_CHARGING;
@@ -2272,7 +2293,6 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 }
 
 static atomic_t psyche_charging_enabled = ATOMIC_INIT(1);
-static atomic_t psyche_input_suspend = ATOMIC_INIT(0);
 
 static ssize_t charging_enabled_show(struct device *dev,
 				     struct device_attribute *attr, char *buf)
@@ -2311,18 +2331,29 @@ static DEVICE_ATTR_RW(battery_charging_enabled);
 static ssize_t input_suspend_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%d\n", atomic_read(&psyche_input_suspend));
+	int ret = psyche_smb5_get_input_suspend();
+
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%d\n", ret);
 }
 
 static ssize_t input_suspend_store(struct device *dev,
 				   struct device_attribute *attr,
 				   const char *buf, size_t count)
 {
-	int val;
+	bool suspend;
+	int ret;
 
-	if (kstrtoint(buf, 0, &val))
-		return -EINVAL;
-	atomic_set(&psyche_input_suspend, val ? 1 : 0);
+	ret = kstrtobool(buf, &suspend);
+	if (ret)
+		return ret;
+
+	ret = psyche_smb5_set_input_suspend(suspend);
+	if (ret)
+		return ret;
+
+	power_supply_changed(dev_get_drvdata(dev));
 	return count;
 }
 static DEVICE_ATTR_RW(input_suspend);

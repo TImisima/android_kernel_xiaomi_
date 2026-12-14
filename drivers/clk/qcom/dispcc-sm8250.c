@@ -7,6 +7,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 
@@ -1396,10 +1397,18 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	return ret;
 }
 
+/* Drop only DISPCC boot holds, before allowing its power domains to idle. */
+static void disp_cc_sm8250_sync_state(struct device *dev)
+{
+	clk_sync_state(dev);
+	of_genpd_sync_state(dev->of_node);
+}
+
 static struct platform_driver disp_cc_sm8250_driver = {
 	.probe = disp_cc_sm8250_probe,
 	.driver = {
 		.name = "disp_cc-sm8250",
+		.sync_state = disp_cc_sm8250_sync_state,
 		.of_match_table = disp_cc_sm8250_match_table,
 	},
 };

@@ -3,10 +3,13 @@
  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 
@@ -1450,21 +1453,25 @@ static struct clk_branch cam_cc_fd_core_uar_clk = {
 	},
 };
 
+#define CAM_CC_GDSC_CBCR	0xc16c
+
+static struct clk_init_data cam_cc_gdsc_clk_init = {
+	.name = "cam_cc_gdsc_clk",
+	.parent_hws = (const struct clk_hw*[]){
+		&cam_cc_xo_clk_src.clkr.hw
+	},
+	.num_parents = 1,
+	.flags = CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
+	.ops = &clk_branch2_ops,
+};
+
 static struct clk_branch cam_cc_gdsc_clk = {
-	.halt_reg = 0xc16c,
+	.halt_reg = CAM_CC_GDSC_CBCR,
 	.halt_check = BRANCH_HALT,
 	.clkr = {
-		.enable_reg = 0xc16c,
+		.enable_reg = CAM_CC_GDSC_CBCR,
 		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "cam_cc_gdsc_clk",
-			.parent_hws = (const struct clk_hw*[]){
-				&cam_cc_xo_clk_src.clkr.hw
-			},
-			.num_parents = 1,
-			.flags = CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
-			.ops = &clk_branch2_ops,
-		},
+		.hw.init = &cam_cc_gdsc_clk_init,
 	},
 };
 
@@ -2422,6 +2429,75 @@ static const struct of_device_id cam_cc_sm8250_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, cam_cc_sm8250_match_table);
 
+struct cam_cc_mmcx_notifier {
+	struct notifier_block nb;
+	struct regmap *regmap;
+};
+
+static int cam_cc_sm8250_mmcx_notify(struct notifier_block *nb,
+				     unsigned long event, void *data)
+{
+	struct cam_cc_mmcx_notifier *ctx =
+		container_of(nb, struct cam_cc_mmcx_notifier, nb);
+
+	/*
+	 * MMCX is up, but its child GDSCs have not started their FSMs yet.
+	 * A GDSC consumer need not runtime-resume the CAMCC provider itself.
+	 * Only fast MMIO here: genpd holds its lock, so no CCF or runtime PM.
+	 */
+	if (event == GENPD_NOTIFY_ON)
+		qcom_branch_set_clk_en(ctx->regmap, CAM_CC_GDSC_CBCR);
+
+	return NOTIFY_OK;
+}
+
+static void cam_cc_sm8250_remove_notifier(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+static int cam_cc_sm8250_setup_gdsc_clk(struct device *dev, struct regmap *regmap)
+{
+	struct cam_cc_mmcx_notifier *ctx;
+	struct clk *xo;
+	int ret;
+
+	/*
+	 * Keep the FSM's physical gate armed while MMCX is powered, without
+	 * a permanent prepare of a CAMCC clock. Vote for the shared XO in
+	 * active/wake only. Normal camera clients retain their own XO votes.
+	 */
+	xo = devm_clk_get_enabled(dev, "bi_tcxo_ao");
+	if (IS_ERR(xo))
+		return dev_err_probe(dev, PTR_ERR(xo), "failed to vote for active XO\n");
+
+	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->regmap = regmap;
+	ctx->nb.notifier_call = cam_cc_sm8250_mmcx_notify;
+	ret = dev_pm_genpd_add_notifier(dev, &ctx->nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to monitor MMCX\n");
+
+	ret = devm_add_action_or_reset(dev, cam_cc_sm8250_remove_notifier, dev);
+	if (ret)
+		return ret;
+
+	cam_cc_gdsc_clk_init.flags &= ~CLK_IS_CRITICAL;
+	cam_cc_gdsc_clk_init.ops = &clk_branch2_aon_ops;
+
+	return 0;
+}
+
+static void cam_cc_sm8250_sync_state(struct device *dev)
+{
+	if (of_machine_is_compatible("xiaomi,psyche"))
+		clk_sync_state(dev);
+	of_genpd_sync_state(dev->of_node);
+}
+
 static int cam_cc_sm8250_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
@@ -2447,11 +2523,17 @@ static int cam_cc_sm8250_probe(struct platform_device *pdev)
 	clk_lucid_pll_configure(&cam_cc_pll3, regmap, &cam_cc_pll3_config);
 	clk_lucid_pll_configure(&cam_cc_pll4, regmap, &cam_cc_pll4_config);
 
-	/* Keep CAM_CC_GDSC_CLK always-on so GDSC power-on FSM can complete */
-	qcom_branch_set_clk_en(regmap, 0xc16c);
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		ret = cam_cc_sm8250_setup_gdsc_clk(&pdev->dev, regmap);
+		if (ret)
+			goto out;
+	}
+
+	/* The first power-on precedes notifier registration. */
+	qcom_branch_set_clk_en(regmap, CAM_CC_GDSC_CBCR);
 
 	ret = qcom_cc_really_probe(&pdev->dev, &cam_cc_sm8250_desc, regmap);
-
+out:
 	pm_runtime_put(&pdev->dev);
 
 	return ret;
@@ -2461,6 +2543,7 @@ static struct platform_driver cam_cc_sm8250_driver = {
 	.probe = cam_cc_sm8250_probe,
 	.driver = {
 		.name = "cam_cc-sm8250",
+		.sync_state = cam_cc_sm8250_sync_state,
 		.of_match_table = cam_cc_sm8250_match_table,
 	},
 };

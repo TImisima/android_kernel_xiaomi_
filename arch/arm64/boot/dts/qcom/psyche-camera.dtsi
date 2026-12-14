@@ -20,11 +20,8 @@
 };
 
 /*
- * Keep &camcc at sm8250.dtsi's default required-opps = <&rpmhpd_opp_low_svs>
- * (64) rather than NOM (256): cam_cc_gdsc_clk is CLK_IS_CRITICAL, so voting
- * NOM here pins the entire RPMHPD_MMCX rail at 256 24/7 even when camera is
- * closed (defeating DPU CMD-idle LOW_SVS drop). When camera opens,
- * cam_mmcx_bridge (vin-supply of titan_top_gdsc) dynamically votes NOM (256).
+ * Keep the CAMCC provider at LOW_SVS while active. The separate
+ * cam_mmcx_bridge supplies the TURBO vote for the Titan regulator tree.
  */
 
 #ifndef PSYCHE_FULL_PMIC_THERMAL
@@ -34,7 +31,7 @@
 			regulator-name = "vreg_s5a_1p9";
 			regulator-min-microvolt = <1900000>;
 			regulator-max-microvolt = <2040000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 	};
 
@@ -43,7 +40,7 @@
 			regulator-name = "vreg_s8c_1p35";
 			regulator-min-microvolt = <1350000>;
 			regulator-max-microvolt = <1400000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 	};
 };

@@ -3,6 +3,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -607,6 +608,37 @@ static int dsi_phy_get_id(struct msm_dsi_phy *phy)
 	return -EINVAL;
 }
 
+/*
+ * On psyche the parent MDSS bulk-enables the very same iface before
+ * runtime PM resumes any child, including CCF accesses to the PHY PLL.
+ * pm_clk_add() would keep a second prepare until unbind, pinning DISPCC.
+ * Do not take the CCF prepare lock from the PHY PM callbacks: a concurrent
+ * PLL prepare can hold that lock while waiting for PHY suspend to finish.
+ */
+static bool dsi_phy_parent_owns_iface(struct device *dev)
+{
+	struct device *parent = dev->parent;
+	struct clk *iface, *mdss_iface;
+	bool shared;
+
+	if (!of_machine_is_compatible("xiaomi,psyche") || !parent ||
+	    !of_device_is_compatible(parent->of_node, "qcom,sm8250-mdss") ||
+	    !pm_runtime_enabled(parent) || parent->power.ignore_children)
+		return false;
+
+	iface = clk_get(dev, "iface");
+	if (IS_ERR(iface))
+		return false;
+
+	mdss_iface = clk_get(parent, "iface");
+	shared = !IS_ERR(mdss_iface) && clk_is_match(iface, mdss_iface);
+	if (!IS_ERR(mdss_iface))
+		clk_put(mdss_iface);
+	clk_put(iface);
+
+	return shared;
+}
+
 static int dsi_phy_driver_probe(struct platform_device *pdev)
 {
 	struct msm_dsi_phy *phy;
@@ -688,9 +720,11 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = pm_clk_add(dev, "iface");
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+	if (!dsi_phy_parent_owns_iface(dev)) {
+		ret = pm_clk_add(dev, "iface");
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "Unable to get iface clk\n");
+	}
 
 	if (phy->cfg->ops.pll_init) {
 		ret = phy->cfg->ops.pll_init(phy);

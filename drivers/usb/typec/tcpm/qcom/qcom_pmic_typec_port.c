@@ -193,6 +193,8 @@
 static DEFINE_MUTEX(psyche_smb5_lock);
 static struct pmic_typec_port *psyche_smb5_port;
 static bool psyche_smb5_cp_mode;
+static bool psyche_smb5_input_suspended;
+static bool psyche_smb5_buck_disabled;
 static u32 psyche_smb5_saved_mv = 5000;
 static u32 psyche_smb5_saved_ma = 500;
 static bool psyche_smb5_saved_pd;
@@ -405,6 +407,15 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
 
+	/* TCPM need not call set_current_limit() on a physical unplug. */
+	if (!ret && !(misc_stat & TYPEC_VBUS_DETECT) &&
+	    of_machine_is_compatible("xiaomi,psyche")) {
+		mutex_lock(&psyche_smb5_lock);
+		if (psyche_smb5_input_suspended && psyche_smb5_port == pmic_typec_port)
+			psyche_smb5_detach_locked(pmic_typec_port);
+		mutex_unlock(&psyche_smb5_lock);
+	}
+
 	if (vbus_change || legacy_change) {
 		if (of_machine_is_compatible("xiaomi,psyche")) {
 			unsigned int misc_v = 0;
@@ -529,6 +540,10 @@ static void psyche_smb5_program_locked(struct pmic_typec_port *port,
 	u32 clamped;
 	u8 icl_code, allow_ov;
 
+	/* TCPM and legacy updates still save the latest negotiated limits. */
+	if (psyche_smb5_input_suspended)
+		return;
+
 	if (cp_mode) {
 		/*
 		 * Direct Charge Pump mode (LN8000 active):
@@ -606,15 +621,21 @@ static void psyche_smb5_program_locked(struct pmic_typec_port *port,
 				   clamped >= 500 ? SMB5_USB51_MODE_BIT : 0);
 		regmap_write(port->regmap, SMB5_USBIN_CURRENT_LIMIT_CFG, icl_code);
 	}
-	regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL,
-			   SMB5_USBIN_SUSPEND_BIT, 0);
+	if (regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL,
+			       SMB5_USBIN_SUSPEND_BIT, 0))
+		return;
 	regmap_update_bits(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD,
 			   SMB5_CHARGING_ENABLE_CMD_BIT,
-			   SMB5_CHARGING_ENABLE_CMD_BIT);
+			   psyche_smb5_buck_disabled ? 0 : SMB5_CHARGING_ENABLE_CMD_BIT);
 }
 
 static void psyche_smb5_detach_locked(struct pmic_typec_port *port)
 {
+	psyche_smb5_input_suspended = false;
+	psyche_smb5_buck_disabled = false;
+	if (regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL,
+			       SMB5_USBIN_SUSPEND_BIT, 0))
+		dev_warn(port->dev, "failed to release USBIN suspend on detach\n");
 	psyche_smb5_cp_mode = false;
 	psyche_smb5_saved_mv = 5000;
 	psyche_smb5_saved_ma = 500;
@@ -635,6 +656,114 @@ static void psyche_smb5_detach_locked(struct pmic_typec_port *port)
 			   SMB5_CHARGING_ENABLE_CMD_BIT);
 }
 
+static int psyche_smb5_read_suspend_locked(struct pmic_typec_port *port)
+{
+	unsigned int cmd, chg;
+	int ret;
+
+	ret = regmap_read(port->regmap, SMB5_USBIN_CMD_IL, &cmd);
+	if (ret || !(cmd & SMB5_USBIN_SUSPEND_BIT))
+		return ret;
+
+	ret = regmap_read(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD, &chg);
+	if (ret)
+		return ret;
+
+	return (chg & SMB5_CHARGING_ENABLE_CMD_BIT) ? -EIO : 1;
+}
+
+int psyche_smb5_get_input_suspend(void)
+{
+	int ret;
+
+	mutex_lock(&psyche_smb5_lock);
+	ret = psyche_smb5_port ? psyche_smb5_read_suspend_locked(psyche_smb5_port) : -ENODEV;
+	mutex_unlock(&psyche_smb5_lock);
+	return ret;
+}
+
+int qcom_pmic_typec_port_set_input_suspend(bool suspend)
+{
+	struct pmic_typec_port *port;
+	unsigned int misc, chg;
+	int ret;
+
+	mutex_lock(&psyche_smb5_lock);
+	port = psyche_smb5_port;
+	if (!port) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* A separate LN8000 path could still feed the battery. */
+	if (psyche_smb5_cp_mode) {
+		ret = suspend ? -EBUSY : 0;
+		goto out;
+	}
+
+	ret = regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc);
+	if (ret)
+		goto out;
+	if (!(misc & TYPEC_VBUS_DETECT) || READ_ONCE(port->vbus_enabled)) {
+		if (psyche_smb5_input_suspended)
+			psyche_smb5_detach_locked(port);
+		ret = suspend ? -ENOTCONN : 0;
+		goto out;
+	}
+
+	if (!suspend) {
+		if (!psyche_smb5_input_suspended) {
+			ret = 0;
+			goto out;
+		}
+		psyche_smb5_input_suspended = false;
+		psyche_smb5_program_locked(port, psyche_smb5_saved_ma,
+					   psyche_smb5_saved_mv, psyche_smb5_saved_pd, false);
+		ret = psyche_smb5_read_suspend_locked(port);
+		if (ret > 0)
+			ret = -EIO;
+		if (!ret)
+			ret = regmap_read(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD, &chg);
+		if (!ret && !!(chg & SMB5_CHARGING_ENABLE_CMD_BIT) == psyche_smb5_buck_disabled)
+			ret = -EIO;
+		if (ret)
+			psyche_smb5_input_suspended = true; /* Allow retry. */
+		goto out;
+	}
+
+	ret = regmap_read(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD, &chg);
+	if (ret)
+		goto out;
+	if (!psyche_smb5_input_suspended)
+		psyche_smb5_buck_disabled = !(chg & SMB5_CHARGING_ENABLE_CMD_BIT);
+	ret = regmap_update_bits(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD,
+				 SMB5_CHARGING_ENABLE_CMD_BIT, 0);
+	if (ret)
+		goto out;
+	ret = regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL,
+				 SMB5_USBIN_SUSPEND_BIT, SMB5_USBIN_SUSPEND_BIT);
+	if (!ret) {
+		ret = psyche_smb5_read_suspend_locked(port);
+		if (ret == 1) {
+			psyche_smb5_input_suspended = true;
+			ret = 0;
+			goto out;
+		}
+		if (!ret)
+			ret = -EIO;
+	}
+	/* Keep a failed rollback recoverable through another write of 0. */
+	if (!psyche_smb5_input_suspended &&
+	    (regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL,
+				SMB5_USBIN_SUSPEND_BIT, 0) ||
+	     regmap_update_bits(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD,
+				SMB5_CHARGING_ENABLE_CMD_BIT, chg)))
+		psyche_smb5_input_suspended = true;
+out:
+	mutex_unlock(&psyche_smb5_lock);
+	return ret;
+}
+
 int psyche_smb5_set_cp_mode(bool enable)
 {
 	struct pmic_typec_port *port;
@@ -644,6 +773,10 @@ int psyche_smb5_set_cp_mode(bool enable)
 	if (!port) {
 		mutex_unlock(&psyche_smb5_lock);
 		return -ENODEV;
+	}
+	if (enable && psyche_smb5_input_suspended) {
+		mutex_unlock(&psyche_smb5_lock);
+		return -EBUSY;
 	}
 	psyche_smb5_cp_mode = enable;
 	if (enable)
@@ -670,9 +803,15 @@ int psyche_smb5_set_charging_enable(bool enable)
 		mutex_unlock(&psyche_smb5_lock);
 		return -ENODEV;
 	}
+	if (enable && psyche_smb5_input_suspended) {
+		mutex_unlock(&psyche_smb5_lock);
+		return -EBUSY;
+	}
 	ret = regmap_update_bits(port->regmap, SMB5_CHGR_CHARGING_ENABLE_CMD,
 				 SMB5_CHARGING_ENABLE_CMD_BIT,
 				 enable ? SMB5_CHARGING_ENABLE_CMD_BIT : 0);
+	if (!ret)
+		psyche_smb5_buck_disabled = !enable;
 	mutex_unlock(&psyche_smb5_lock);
 	return ret;
 }
@@ -724,6 +863,9 @@ static void psyche_smb5_init(struct pmic_typec_port *port)
 
 	mutex_lock(&psyche_smb5_lock);
 	psyche_smb5_port = port;
+	psyche_smb5_input_suspended = false;
+	psyche_smb5_buck_disabled = false;
+	regmap_update_bits(port->regmap, SMB5_USBIN_CMD_IL, SMB5_USBIN_SUSPEND_BIT, 0);
 	psyche_smb5_cp_mode = false;
 
 	regmap_read(port->regmap, SMB5_CHGR_FAST_CHARGE_CURRENT_CFG, &fcc);
@@ -786,7 +928,10 @@ static int qcom_pmic_typec_port_set_current_limit(struct tcpc_dev *tcpc,
 	mutex_lock(&psyche_smb5_lock);
 	regmap_read(port->regmap, SMB5_USBIN_APSD_RESULT_STATUS, &apsd);
 	regmap_read(port->regmap, SMB5_USBIN_INT_RT_STS, &rt);
-	regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc);
+	if (regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc)) {
+		mutex_unlock(&psyche_smb5_lock);
+		return -EIO;
+	}
 	vbus_on = !!(misc & TYPEC_VBUS_DETECT);
 
 	if (!vbus_on) {
@@ -1224,8 +1369,11 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 	}
 
 	mutex_lock(&psyche_smb5_lock);
-	if (psyche_smb5_port == pmic_typec_port)
+	if (psyche_smb5_port == pmic_typec_port) {
+		if (psyche_smb5_input_suspended)
+			psyche_smb5_detach_locked(pmic_typec_port);
 		psyche_smb5_port = NULL;
+	}
 	mutex_unlock(&psyche_smb5_lock);
 
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)

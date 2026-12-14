@@ -29,6 +29,15 @@ struct pmic_typec_resources {
 	const struct pmic_typec_port_resources	*port_res;
 };
 
+/* Built-in fuel gauge interface. Leave USB role and TCPM data paths alone. */
+int psyche_smb5_set_input_suspend(bool suspend)
+{
+	if (!of_machine_is_compatible("xiaomi,psyche"))
+		return -ENODEV;
+
+	return qcom_pmic_typec_port_set_input_suspend(suspend);
+}
+
 static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
 {
 	return 0;

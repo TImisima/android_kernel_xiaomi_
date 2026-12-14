@@ -24,6 +24,10 @@ struct pmic_typec_port_resources {
 
 /* API */
 
+int psyche_smb5_set_input_suspend(bool suspend);
+int psyche_smb5_get_input_suspend(void);
+int qcom_pmic_typec_port_set_input_suspend(bool suspend);
+
 extern const struct pmic_typec_port_resources pm8150b_port_res;
 
 int qcom_pmic_typec_port_probe(struct platform_device *pdev,
