@@ -30,6 +30,7 @@ struct pwrseq_qcom_wcn_ctx {
 	struct device_node *of_node;
 	const struct pwrseq_qcom_wcn_pdata *pdata;
 	struct regulator_bulk_data *regs;
+	struct regulator *vddasd;
 	struct gpio_desc *bt_gpio;
 	struct gpio_desc *wlan_gpio;
 	struct gpio_desc *xo_clk_gpio;
@@ -130,6 +131,23 @@ static const struct pwrseq_unit_data *pwrseq_qcom_wcn6855_unit_deps[] = {
 static int pwrseq_qcom_wcn_bt_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
+
+	if (ctx->vddasd) {
+		ret = regulator_set_voltage(ctx->vddasd, 3024000, 3304000);
+		if (ret)
+			return ret;
+
+		ret = regulator_set_load(ctx->vddasd, 10000);
+		if (ret)
+			return ret;
+
+		ret = regulator_enable(ctx->vddasd);
+		if (ret) {
+			regulator_set_load(ctx->vddasd, 0);
+			return ret;
+		}
+	}
 
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->bt_gpio, 1);
@@ -141,10 +159,16 @@ static int pwrseq_qcom_wcn_bt_enable(struct pwrseq_device *pwrseq)
 static int pwrseq_qcom_wcn_bt_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret = 0;
 
 	gpiod_set_value_cansleep(ctx->bt_gpio, 0);
 
-	return 0;
+	if (ctx->vddasd) {
+		ret = regulator_disable(ctx->vddasd);
+		regulator_set_load(ctx->vddasd, 0);
+	}
+
+	return ret;
 }
 
 static const struct pwrseq_unit_data pwrseq_qcom_wcn_bt_unit_data = {
@@ -390,6 +414,17 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret,
 				     "Failed to get all regulators\n");
+
+	if (of_device_is_compatible(dev->of_node, "qcom,qca6390-pmu")) {
+		ctx->vddasd = devm_regulator_get_optional(dev, "vddasd");
+		if (IS_ERR(ctx->vddasd)) {
+			if (PTR_ERR(ctx->vddasd) == -ENODEV)
+				ctx->vddasd = NULL;
+			else
+				return dev_err_probe(dev, PTR_ERR(ctx->vddasd),
+						     "Failed to get optional vddasd regulator\n");
+		}
+	}
 
 	ctx->bt_gpio = devm_gpiod_get_optional(dev, "bt-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->bt_gpio))

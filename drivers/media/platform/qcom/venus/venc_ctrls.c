@@ -72,14 +72,21 @@ static int dynamic_bitrate_update(struct venus_inst *inst, u32 bitrate,
 {
 	int ret = 0;
 
-	mutex_lock(&inst->lock);
 	if (inst->streamon_out && inst->streamon_cap) {
-		u32 ptype = HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE;
-		struct hfi_bitrate brate = { .bitrate = bitrate, .layer_id = layer_id };
+		ret = venc_pm_get(inst);
+		if (ret)
+			return ret;
 
-		ret = hfi_session_set_property(inst, ptype, &brate);
+		mutex_lock(&inst->lock);
+		if (inst->streamon_out && inst->streamon_cap) {
+			u32 ptype = HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE;
+			struct hfi_bitrate brate = { .bitrate = bitrate, .layer_id = layer_id };
+
+			ret = hfi_session_set_property(inst, ptype, &brate);
+		}
+		mutex_unlock(&inst->lock);
+		venc_pm_put(inst, true);
 	}
-	mutex_unlock(&inst->lock);
 
 	return ret;
 }
@@ -259,17 +266,22 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctr->num_b_frames = bframes;
 		break;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
-		mutex_lock(&inst->lock);
 		if (inst->streamon_out && inst->streamon_cap) {
-			ptype = HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME;
-			ret = hfi_session_set_property(inst, ptype, &en);
-
-			if (ret) {
-				mutex_unlock(&inst->lock);
+			ret = venc_pm_get(inst);
+			if (ret)
 				return ret;
+
+			mutex_lock(&inst->lock);
+			if (inst->streamon_out && inst->streamon_cap) {
+				ptype = HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME;
+				ret = hfi_session_set_property(inst, ptype, &en);
 			}
+			mutex_unlock(&inst->lock);
+			venc_pm_put(inst, true);
+
+			if (ret)
+				return ret;
 		}
-		mutex_unlock(&inst->lock);
 		break;
 	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
 		ctr->rc_enable = ctrl->val;

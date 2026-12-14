@@ -651,6 +651,8 @@ static int platform_get_bufreq(struct venus_inst *inst, u32 buftype,
 	} else {
 		params.width = inst->out_width;
 		params.height = inst->out_height;
+		params.out_width = inst->width;
+		params.out_height = inst->height;
 		params.codec = inst->fmt_cap->pixfmt;
 		params.hfi_color_fmt = to_hfi_raw_fmt(inst->fmt_out->pixfmt);
 		params.enc.work_mode = VIDC_WORK_MODE_2;

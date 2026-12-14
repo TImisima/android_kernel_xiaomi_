@@ -523,9 +523,6 @@ static int venc_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
-static int venc_pm_get(struct venus_inst *inst);
-static int venc_pm_put(struct venus_inst *inst, bool autosuspend);
-
 static int
 venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 {
@@ -607,7 +604,7 @@ static const struct v4l2_ioctl_ops venc_ioctl_ops = {
 	.vidioc_encoder_cmd = venc_encoder_cmd,
 };
 
-static int venc_pm_get(struct venus_inst *inst)
+int venc_pm_get(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -620,7 +617,7 @@ static int venc_pm_get(struct venus_inst *inst)
 	return ret < 0 ? ret : 0;
 }
 
-static int venc_pm_put(struct venus_inst *inst, bool autosuspend)
+int venc_pm_put(struct venus_inst *inst, bool autosuspend)
 {
 	struct venus_core *core = inst->core;
 	struct device *dev = core->dev_enc;
@@ -773,7 +770,7 @@ static int venc_set_properties(struct venus_inst *inst)
 		 * n > 1 - every n-th I-frame will be IDR frame
 		 */
 		ptype = HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD;
-		idrp.idr_period = 0;
+		idrp.idr_period = 1;
 		ret = hfi_session_set_property(inst, ptype, &idrp);
 		if (ret)
 			return ret;

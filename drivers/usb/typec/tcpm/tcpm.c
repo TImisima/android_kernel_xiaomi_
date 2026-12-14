@@ -4306,9 +4306,21 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		 */
 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
-			tcpm_log(port,
-				 "Data role mismatch, initiating error recovery");
-			tcpm_set_state(port, ERROR_RECOVERY, 0);
+			if (of_machine_is_compatible("xiaomi,psyche") &&
+			    port->pwr_role == TYPEC_SINK) {
+				tcpm_log(port,
+					 "Ignoring partner data-role mismatch as sink (psyche quirk)");
+				if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
+					tcpm_pd_ext_msg_request(port, msg);
+				else if (cnt)
+					tcpm_pd_data_request(port, msg, rx_sop_type);
+				else
+					tcpm_pd_ctrl_request(port, msg, rx_sop_type);
+			} else {
+				tcpm_log(port,
+					 "Data role mismatch, initiating error recovery");
+				tcpm_set_state(port, ERROR_RECOVERY, 0);
+			}
 		} else {
 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
 				tcpm_pd_ext_msg_request(port, msg);

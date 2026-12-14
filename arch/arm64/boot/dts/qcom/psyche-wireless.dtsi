@@ -32,6 +32,21 @@
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_AUTO RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
 		};
+
+		/*
+		 * PM8150 LDO16 (ldoa16): external Bluetooth 2.4 GHz Antenna Switch
+		 * Diversity (ASD) RF switch supply (stock qca,bt-vdd-asd-supply,
+		 * 3.024V-3.304V @ 10mA HPM). Managed dynamically by pwrseq-qcom-wcn
+		 * on BT enable/disable so s2idle standby drain stays unaffected.
+		 */
+		vreg_l16a_bt: ldo16 {
+			regulator-name = "vreg_l16a_3p0";
+			regulator-min-microvolt = <3024000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+		};
 	};
 
 	regulators-1 {
@@ -62,6 +77,7 @@
 		vddpcie1p3-supply = <&vreg_s8c>;
 		vddpcie1p9-supply = <&vreg_s5a>;
 		vddio-supply = <&vreg_s4a>;
+		vddasd-supply = <&vreg_l16a_bt>;
 
 		wlan-enable-gpios = <&tlmm 20 GPIO_ACTIVE_HIGH>;
 		bt-enable-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;

@@ -997,6 +997,7 @@ static int vdec_queue_setup(struct vb2_queue *q,
 						    inst->width,
 						    inst->height);
 		inst->output_buf_size = sizes[0];
+		inst->output2_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
 

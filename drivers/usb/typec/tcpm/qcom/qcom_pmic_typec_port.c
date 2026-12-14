@@ -571,19 +571,20 @@ static void psyche_smb5_program_locked(struct pmic_typec_port *port,
 				   SMB5_ADAPTER_ALLOW_5V_TO_12V);
 		if (mv >= 11500)
 			allow_ov = SMB5_ALLOW_OVERRIDE_FORCE_12V;
-		else if (mv >= 8500 && mv <= 9500)
-			allow_ov = SMB5_ALLOW_OVERRIDE_FORCE_9V;
-		else if (mv > 5500)
-			allow_ov = SMB5_ALLOW_OVERRIDE_CONTINUOUS;
 		else
-			allow_ov = SMB5_ALLOW_OVERRIDE_FORCE_5V;
+			allow_ov = SMB5_ALLOW_OVERRIDE_CONTINUOUS;
 		regmap_write(port->regmap, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE, allow_ov);
 	} else {
+		/*
+		 * Keep the 5V-12V continuous window open while VBUS is active so a
+		 * charger staying at 9V across a PD fallback or HVDCP ramp does not
+		 * trip SMB5 USBIN_OV (0mA). Detach restores ALLOW_OVERRIDE_NULL.
+		 */
 		regmap_update_bits(port->regmap, SMB5_USBIN_ADAPTER_ALLOW_CFG,
 				   SMB5_ADAPTER_ALLOW_MASK,
 				   SMB5_ADAPTER_ALLOW_5V_TO_12V);
 		regmap_write(port->regmap, SMB5_USBIN_ADAPTER_ALLOW_OVERRIDE,
-			     SMB5_ALLOW_OVERRIDE_NULL);
+			     SMB5_ALLOW_OVERRIDE_CONTINUOUS);
 	}
 
 	regmap_update_bits(port->regmap, SMB5_USBIN_AICL_OPTIONS_CFG,

@@ -1263,6 +1263,8 @@ static int bufreq_enc(struct hfi_plat_buffers_params *params, u32 buftype,
 	const struct enc_bufsize_ops *enc_ops;
 	u32 width = params->width;
 	u32 height = params->height;
+	u32 enc_width = params->out_width ? params->out_width : width;
+	u32 enc_height = params->out_height ? params->out_height : height;
 	bool is_tenbit = params->enc.is_tenbit;
 	u32 num_bframes = params->enc.num_b_frames;
 	u32 codec = params->codec;
@@ -1304,14 +1306,23 @@ static int bufreq_enc(struct hfi_plat_buffers_params *params, u32 buftype,
 		   buftype == HFI_BUFFER_OUTPUT2) {
 		count_min = output_buffer_count(VIDC_SESSION_TYPE_ENC, codec);
 		hfi_bufreq_set_count_min(bufreq, version, count_min);
-		bufreq->size = calculate_enc_output_frame_size(width, height,
-							       rc_type);
+		bufreq->size = max(calculate_enc_output_frame_size(width, height,
+								   rc_type),
+				   calculate_enc_output_frame_size(enc_width,
+								   enc_height,
+								   rc_type));
 	} else if (buftype == HFI_BUFFER_INTERNAL_SCRATCH(version)) {
-		bufreq->size = enc_ops->scratch(width, height, work_mode,
-						num_vpp_pipes, rc_type);
+		bufreq->size = max(enc_ops->scratch(width, height, work_mode,
+						    num_vpp_pipes, rc_type),
+				   enc_ops->scratch(enc_width, enc_height,
+						    work_mode, num_vpp_pipes,
+						    rc_type));
 	} else if (buftype == HFI_BUFFER_INTERNAL_SCRATCH_1(version)) {
-		bufreq->size = enc_ops->scratch1(width, height, num_ref,
-						 is_tenbit, num_vpp_pipes);
+		bufreq->size = max(enc_ops->scratch1(width, height, num_ref,
+						     is_tenbit, num_vpp_pipes),
+				   enc_ops->scratch1(enc_width, enc_height,
+						     num_ref, is_tenbit,
+						     num_vpp_pipes));
 	} else if (buftype == HFI_BUFFER_INTERNAL_SCRATCH_2(version)) {
 		bufreq->size = enc_ops->scratch2(width, height, num_ref,
 						 is_tenbit);
