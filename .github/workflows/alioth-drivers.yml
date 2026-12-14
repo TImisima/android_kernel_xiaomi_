@@ -32,7 +32,7 @@ jobs:
       - name: Install compilation tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang-18 llvm-18 lld-18 flex bison libssl-dev libelf-dev bc python3 gcc-aarch64-linux-gnu kmod
+          sudo apt-get install -y build-essential clang-18 llvm-18 lld-18 flex bison libssl-dev libelf-dev bc python3 gcc-aarch64-linux-gnu kmod dwarves
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
       - name: Download pinned successful baseline diagnostics
         env:
@@ -59,7 +59,8 @@ jobs:
           mkdir -p out/kernel
           cp out/baseline/effective.config out/kernel/.config
           make O="$PWD/out/kernel" olddefconfig
-          cmp out/kernel/.config out/baseline/effective.config
+          cp out/kernel/.config out/diagnostics/effective.config
+          diff -u out/baseline/effective.config out/kernel/.config > out/diagnostics/config.diff || { cat out/diagnostics/config.diff; exit 1; }
           make O="$PWD/out/kernel" -j4 modules_prepare
           cp out/baseline/Module.symvers out/kernel/Module.symvers
           cmp out/kernel/include/config/kernel.release out/baseline/kernel.release
