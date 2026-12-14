@@ -89,6 +89,13 @@ config SND_SOC_QDSP6_AFE_CLOCKS
 config SND_SOC_QDSP6_ADM
 	tristate
 
+config SND_SOC_QDSP6_VOICE
+	tristate "Qualcomm QDSP6 cellular voice with SDX55M"
+	depends on SND_SOC_QDSP6_AFE && SND_SOC_QDSP6_ROUTING
+	depends on QCOM_APR && MHI_BUS && OF && m
+	help
+	  Enable the MVM, CVS and CVP services, voice DAIs and MHI mailbox.
+
 config SND_SOC_QDSP6_ROUTING
 	tristate
 

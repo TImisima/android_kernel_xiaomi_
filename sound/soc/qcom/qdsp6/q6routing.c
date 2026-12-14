@@ -23,6 +23,7 @@
 #include "q6asm.h"
 #include "q6adm.h"
 #include "q6routing.h"
+#include "q6voice.h"
 
 #define DRV_NAME "q6routing-component"
 
@@ -516,6 +517,65 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_VOICE)
+/* shift encodes the PCM direction and SIM index, reg is the AFE BE. */
+static int voice_get_mixer(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct soc_mixer_control *mc = (void *)k->private_value;
+
+	u->value.integer.value[0] = q6voice_get_port(mc->shift & 1, mc->shift >> 1) == mc->reg;
+	return 0;
+}
+
+static int voice_put_mixer(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(k);
+	struct soc_mixer_control *mc = (void *)k->private_value;
+	int path = mc->shift & 1, stream = mc->shift >> 1;
+	int old = q6voice_get_port(path, stream);
+	bool on = u->value.integer.value[0];
+	int ret;
+
+	if (on == (old == mc->reg))
+		return 0;
+	if (on && old >= 0)
+		return -EBUSY;
+	if (!on) {
+		ret = q6voice_set_port(path, stream, -1);
+		if (ret < 0)
+			return ret;
+	}
+	ret = snd_soc_dapm_mixer_update_power(dapm, k, on, NULL);
+	if (ret < 0) {
+		if (!on)
+			q6voice_set_port(path, stream, old);
+		return ret;
+	}
+	if (on) {
+		ret = q6voice_set_port(path, stream, mc->reg);
+		if (ret < 0) {
+			snd_soc_dapm_mixer_update_power(dapm, k, 0, NULL);
+			return ret;
+		}
+	}
+	return 1;
+}
+
+#define VOICE_SWITCH(label, be, index) \
+	SOC_SINGLE_EXT(label, be, index, 1, 0, voice_get_mixer, voice_put_mixer)
+#define VOICE_RX(be) \
+	VOICE_SWITCH("VoiceMMode1", be, 0), VOICE_SWITCH("VoiceMMode2", be, 1)
+/* Leave room for the port digit and NUL in the 44-byte ALSA name. */
+#define VOICE_TX(path) \
+	VOICE_SWITCH("TX_CODEC_DMA_TX_3", TX_CODEC_DMA_TX_3, 2 + path), \
+	VOICE_SWITCH("VA_CODEC_DMA_TX_0", VA_CODEC_DMA_TX_0, 2 + path)
+
+static const struct snd_kcontrol_new voice_tx1[] = { VOICE_TX(0) };
+static const struct snd_kcontrol_new voice_tx2[] = { VOICE_TX(1) };
+#else
+#define VOICE_RX(be)
+#endif
+
 static const struct snd_kcontrol_new usb_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(USB_RX) };
 
@@ -538,7 +598,8 @@ static const struct snd_kcontrol_new quinary_mi2s_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(QUINARY_MI2S_RX) };
 
 static const struct snd_kcontrol_new tertiary_mi2s_rx_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(TERTIARY_MI2S_RX) };
+	Q6ROUTING_RX_MIXERS(TERTIARY_MI2S_RX)
+	VOICE_RX(TERTIARY_MI2S_RX) };
 
 static const struct snd_kcontrol_new slimbus_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(SLIMBUS_0_RX) };
@@ -688,7 +749,8 @@ static const struct snd_kcontrol_new wsa_codec_dma_rx_1_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(WSA_CODEC_DMA_RX_1) };
 
 static const struct snd_kcontrol_new rx_codec_dma_rx_0_mixer_controls[] = {
-	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_0) };
+	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_0)
+	VOICE_RX(RX_CODEC_DMA_RX_0) };
 
 static const struct snd_kcontrol_new rx_codec_dma_rx_1_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_1) };
@@ -737,6 +799,12 @@ static const struct snd_kcontrol_new mmul8_mixer_controls[] = {
 	Q6ROUTING_TX_MIXERS(MSM_FRONTEND_DAI_MULTIMEDIA8) };
 
 static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_VOICE)
+	SND_SOC_DAPM_MIXER("VoiceMMode1_UL VoiceMixer", SND_SOC_NOPM, 0, 0,
+			   voice_tx1, ARRAY_SIZE(voice_tx1)),
+	SND_SOC_DAPM_MIXER("VoiceMMode2_UL VoiceMixer", SND_SOC_NOPM, 0, 0,
+			   voice_tx2, ARRAY_SIZE(voice_tx2)),
+#endif
 	/* Mixer definitions */
 	SND_SOC_DAPM_MIXER("HDMI Mixer", SND_SOC_NOPM, 0, 0,
 			   hdmi_mixer_controls,
@@ -959,6 +1027,18 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 };
 
 static const struct snd_soc_dapm_route intercon[] = {
+#if IS_REACHABLE(CONFIG_SND_SOC_QDSP6_VOICE)
+	{ "TERT_MI2S_RX Audio Mixer", "VoiceMMode1", "VoiceMMode1_DL" },
+	{ "RX_CODEC_DMA_RX_0 Audio Mixer", "VoiceMMode1", "VoiceMMode1_DL" },
+	{ "VoiceMMode1_UL", NULL, "VoiceMMode1_UL VoiceMixer" },
+	{ "VoiceMMode1_UL VoiceMixer", "TX_CODEC_DMA_TX_3", "TX_CODEC_DMA_TX_3" },
+	{ "VoiceMMode1_UL VoiceMixer", "VA_CODEC_DMA_TX_0", "VA_CODEC_DMA_TX_0" },
+	{ "TERT_MI2S_RX Audio Mixer", "VoiceMMode2", "VoiceMMode2_DL" },
+	{ "RX_CODEC_DMA_RX_0 Audio Mixer", "VoiceMMode2", "VoiceMMode2_DL" },
+	{ "VoiceMMode2_UL", NULL, "VoiceMMode2_UL VoiceMixer" },
+	{ "VoiceMMode2_UL VoiceMixer", "TX_CODEC_DMA_TX_3", "TX_CODEC_DMA_TX_3" },
+	{ "VoiceMMode2_UL VoiceMixer", "VA_CODEC_DMA_TX_0", "VA_CODEC_DMA_TX_0" },
+#endif
 	Q6ROUTING_RX_DAPM_ROUTE("HDMI Mixer", "HDMI_RX"),
 	Q6ROUTING_RX_DAPM_ROUTE("DISPLAY_PORT_RX Audio Mixer",
 				"DISPLAY_PORT_RX"),

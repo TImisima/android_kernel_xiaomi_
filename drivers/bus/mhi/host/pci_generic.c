@@ -20,6 +20,7 @@
 #include <linux/suspend.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+#include "mhi_sat.h"
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
@@ -354,6 +355,13 @@ static const struct mhi_controller_config mhi_qcom_sa8775p_config = {
 	.event_cfg = mhi_qcom_sa8775p_events,
 };
 
+/* The core enumerates offload clients as DL and requires a nonzero count. */
+#define PSYCHE_OFFLOAD(id, label, er) { \
+	.num = id, .name = label, .num_elements = 1, .event_ring = er, \
+	.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS), \
+	.doorbell = MHI_DB_BRST_DISABLE, .offload_channel = true, \
+}
+
 static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 64, 1),
 	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 64, 1),
@@ -369,11 +377,16 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 	MHI_CHANNEL_CONFIG_DL(33, "DUN", 32, 3),
 	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 0),
 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
+	PSYCHE_OFFLOAD(50, "ADSP_0", 4),
+	PSYCHE_OFFLOAD(51, "ADSP_1", 4),
+	PSYCHE_OFFLOAD(70, "ADSP_2", 4),
+	PSYCHE_OFFLOAD(71, "ADSP_3", 4),
+	PSYCHE_OFFLOAD(80, "AUDIO_VOICE_0", 0),
 	{
 		.num = 100,
 		.name = "IP_HW0",
 		.num_elements = 512,
-		.event_ring = 4,
+		.event_ring = 5,
 		.dir = DMA_TO_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -386,7 +399,7 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 		.num = 101,
 		.name = "IP_HW0",
 		.num_elements = 512,
-		.event_ring = 5,
+		.event_ring = 6,
 		.dir = DMA_FROM_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -399,7 +412,7 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 		.num = 109,
 		.name = "RMNET_CTL",
 		.num_elements = 128,
-		.event_ring = 6,
+		.event_ring = 7,
 		.dir = DMA_TO_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -412,7 +425,7 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 		.num = 110,
 		.name = "RMNET_CTL",
 		.num_elements = 128,
-		.event_ring = 7,
+		.event_ring = 8,
 		.dir = DMA_FROM_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -428,10 +441,22 @@ static struct mhi_event_config modem_qcom_psyche_sdx55_events[] = {
 	MHI_EVENT_CONFIG_DATA(1, 256),
 	MHI_EVENT_CONFIG_SW_DATA(2, 256),
 	MHI_EVENT_CONFIG_SW_DATA(3, 256),
+	{	/* SW ER 4 must precede all hardware rings. */
+		.num_elements = 512,
+		.irq_moderation_ms = 5,
+		.irq = 0,
+		.priority = 1,
+		.channel = U32_MAX,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = false,
+		.client_managed = true,
+		.offload_channel = true,
+	},
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 5,
-		.irq = 5,
+		.irq = 6,
 		.priority = 1,
 		.mode = MHI_DB_BRST_ENABLE,
 		.data_type = MHI_ER_DATA,
@@ -443,7 +468,7 @@ static struct mhi_event_config modem_qcom_psyche_sdx55_events[] = {
 	{
 		.num_elements = 2048,
 		.irq_moderation_ms = 5,
-		.irq = 6,
+		.irq = 7,
 		.priority = 1,
 		.mode = MHI_DB_BRST_ENABLE,
 		.data_type = MHI_ER_DATA,
@@ -455,7 +480,7 @@ static struct mhi_event_config modem_qcom_psyche_sdx55_events[] = {
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 1,
-		.irq = 7,
+		.irq = 8,
 		.priority = 1,
 		.mode = MHI_DB_BRST_DISABLE,
 		.data_type = MHI_ER_DATA,
@@ -467,7 +492,7 @@ static struct mhi_event_config modem_qcom_psyche_sdx55_events[] = {
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 0,
-		.irq = 8,
+		.irq = 9,
 		.priority = 1,
 		.mode = MHI_DB_BRST_DISABLE,
 		.data_type = MHI_ER_DATA,
@@ -1199,6 +1224,8 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 	/* Nothing to do for now */
 	switch (cb) {
 	case MHI_CB_FATAL_ERROR:
+		mhi_sat_fatal(mhi_cntrl);
+		fallthrough;
 	case MHI_CB_SYS_ERROR:
 		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
 		pm_runtime_forbid(&pdev->dev);

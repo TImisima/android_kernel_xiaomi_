@@ -10,7 +10,44 @@
  * Open in &tlmm gpio-reserved-ranges: 15, 32, 113, 114, 119, 120, 133, 134, 135, 137.
  */
 
+#include <dt-bindings/soc/qcom,apr.h>
+
+&adsp {
+	glink-edge {
+		apr {
+			q6mvm: service@9 {
+				compatible = "qcom,q6mvm";
+				reg = <APR_SVC_ADSP_MVM>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+
+				q6voicedai: dais {
+					compatible = "qcom,q6voice-dais";
+					#sound-dai-cells = <1>;
+				};
+			};
+
+			q6cvs: service@a {
+				compatible = "qcom,q6cvs";
+				reg = <APR_SVC_ADSP_CVS>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+
+			q6cvp: service@b {
+				compatible = "qcom,q6cvp";
+				reg = <APR_SVC_ADSP_CVP>;
+				qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+			};
+		};
+	};
+};
+
 / {
+	voice_mhi: voice-mhi-audio {
+		compatible = "qcom,voice-mhi-audio";
+		memory-region = <&mailbox_mem>;
+		qcom,adsp-iommu-dev = <&q6asmdai>;
+	};
+
 	vph_pwr: vph-pwr-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vph_pwr";
@@ -248,6 +285,20 @@
 	mm3-dai-link {
 		link-name = "MultiMedia3";
 		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>; };
+	};
+
+	voicemmode1-dai-link {
+		link-name = "VoiceMMode1";
+		cpu {
+			sound-dai = <&q6voicedai 0>;
+		};
+	};
+
+	voicemmode2-dai-link {
+		link-name = "VoiceMMode2";
+		cpu {
+			sound-dai = <&q6voicedai 1>;
+		};
 	};
 
 	speaker-dai-link {

@@ -29,3 +29,8 @@ config MHI_BUS_PCI_GENERIC
 	  This driver provides MHI PCI controller driver for devices such as
 	  Qualcomm SDX55 based PCIe modems.
 
+config MHI_BUS_SAT
+	tristate "SDX55M satellite offload over GLINK"
+	depends on MHI_BUS && PCI && RPMSG && OF && m
+	help
+	  Broker ADSP-owned MHI rings over the mhi_sat RPMSG channel.
