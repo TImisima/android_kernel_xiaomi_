@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
@@ -1165,6 +1166,7 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
+	MHI_PCI_DEV_KEEP_D0,
 };
 
 struct mhi_pci_device {
@@ -1862,7 +1864,9 @@ static const struct pci_error_handlers mhi_pci_err_handler = {
 	.reset_done = mhi_pci_reset_done,
 };
 
-static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+static int mhi_pci_runtime_resume(struct device *dev);
+
+static int mhi_pci_suspend_common(struct device *dev, bool keep_d0)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
@@ -1886,7 +1890,25 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	if (err) {
 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+		if (keep_d0 && pdev->is_physfn)
+			mod_timer(&mhi_pdev->health_check_timer,
+				  jiffies + HEALTH_CHECK_PERIOD);
 		return -EBUSY;
+	}
+
+	/*
+	 * M3 quiesces DMA. Save here so PCI noirq keeps the endpoint and
+	 * its upstream bridge in D0 without dropping the enable reference.
+	 */
+	if (keep_d0) {
+		set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		err = pci_save_state(pdev);
+		if (err) {
+			/* The PM core won't resume a failed suspend callback. */
+			pci_load_saved_state(pdev, NULL);
+			mhi_pci_runtime_resume(dev);
+		}
+		return err;
 	}
 
 pci_suspend:
@@ -1894,6 +1916,11 @@ pci_suspend:
 	pci_wake_from_d3(pdev, true);
 
 	return 0;
+}
+
+static int __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+{
+	return mhi_pci_suspend_common(dev, false);
 }
 
 static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
@@ -1906,12 +1933,20 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
-	err = pci_enable_device(pdev);
-	if (err)
-		goto err_recovery;
+	if (test_and_clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status)) {
+		if (!strcmp(pci_name(pdev), "0002:01:00.0"))
+			dev_info(dev, "D0 retention resume ns=%llu wake_enabled=%u\n",
+				 ktime_get_boottime_ns(), device_may_wakeup(dev));
+		/* PCI core handles any required configuration restore. */
+		pci_set_master(pdev);
+	} else {
+		err = pci_enable_device(pdev);
+		if (err)
+			goto err_recovery;
 
-	pci_set_master(pdev);
-	pci_wake_from_d3(pdev, false);
+		pci_set_master(pdev);
+		pci_wake_from_d3(pdev, false);
+	}
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
@@ -1947,8 +1982,17 @@ err_recovery:
 
 static int  __maybe_unused mhi_pci_suspend(struct device *dev)
 {
+	struct pci_dev *pdev = to_pci_dev(dev);
+	bool psyche = psyche_is_sdx55m(pdev);
+	bool keep_d0 = psyche && pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	int ret;
+
 	pm_runtime_disable(dev);
-	return mhi_pci_runtime_suspend(dev);
+	ret = mhi_pci_suspend_common(dev, keep_d0);
+	if (ret && psyche)
+		pm_runtime_enable(dev);
+
+	return ret;
 }
 
 static int __maybe_unused mhi_pci_resume(struct device *dev)

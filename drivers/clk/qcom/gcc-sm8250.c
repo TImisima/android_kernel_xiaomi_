@@ -3659,6 +3659,72 @@ static int gcc_sm8250_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Skip only board-verified boot holds after DFS registration.
+	 * Keep real consumer votes and infrastructure holds intact.
+	 */
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		struct clk_hw *unused[] = {
+			/* PCIe0 and PCIe2 REFGEN */
+			&gcc_pcie0_phy_refgen_clk.clkr.hw,
+			&gcc_pcie2_phy_refgen_clk.clkr.hw,
+			&gcc_pcie_phy_refgen_clk_src.clkr.hw,
+			&gcc_pcie1_phy_refgen_clk.clkr.hw,
+			/* UFS PHY AUX, ICE, AXI and UniPro */
+			&gcc_ufs_phy_phy_aux_clk.clkr.hw,
+			&gcc_ufs_phy_phy_aux_clk_src.clkr.hw,
+			&gcc_ufs_phy_ice_core_clk.clkr.hw,
+			&gcc_ufs_phy_ice_core_clk_src.clkr.hw,
+			&gcc_ufs_phy_axi_clk.clkr.hw,
+			&gcc_aggre_ufs_phy_axi_clk.clkr.hw,
+			&gcc_ufs_phy_axi_clk_src.clkr.hw,
+			&gcc_ufs_phy_unipro_core_clk.clkr.hw,
+			&gcc_ufs_phy_unipro_core_clk_src.clkr.hw,
+			&gcc_aggre_ufs_card_axi_clk.clkr.hw,
+			&gcc_ufs_card_axi_clk_src.clkr.hw,
+			/* USB30 primary master and AXI */
+			&gcc_aggre_usb3_prim_axi_clk.clkr.hw,
+			&gcc_cfg_noc_usb3_prim_axi_clk.clkr.hw,
+			&gcc_usb30_prim_master_clk.clkr.hw,
+			&gcc_usb30_prim_master_clk_src.clkr.hw,
+			/* All three SE12 personalities at a90000 are disabled. */
+			&gcc_qupv3_wrap1_s4_clk.clkr.hw,
+			&gcc_qupv3_wrap1_s4_clk_src.clkr.hw,
+			/* QUP2 SE1 */
+			&gcc_qupv3_wrap2_s1_clk.clkr.hw,
+			&gcc_qupv3_wrap2_s1_clk_src.clkr.hw,
+		};
+		struct clk_hw *ss[] = {
+			&gcc_usb3_prim_phy_aux_clk.clkr.hw,
+			&gcc_usb3_prim_phy_com_aux_clk.clkr.hw,
+			&gcc_usb3_prim_phy_aux_clk_src.clkr.hw,
+		};
+		static struct clk_init_data init[ARRAY_SIZE(unused) + ARRAY_SIZE(ss)];
+		struct device_node *np;
+		unsigned int i;
+		bool skip_ss;
+
+		np = of_find_node_by_path("/soc/phy@88e8000");
+		skip_ss = np && of_device_is_compatible(np, "qcom,sm8250-qmp-usb3-dp-phy") &&
+			  !of_device_is_available(np);
+		of_node_put(np);
+
+		for (i = 0; i < ARRAY_SIZE(init); i++) {
+			struct clk_hw *hw;
+
+			if (i < ARRAY_SIZE(unused))
+				hw = unused[i];
+			else if (skip_ss)
+				hw = ss[i - ARRAY_SIZE(unused)];
+			else
+				break;
+
+			init[i] = *hw->init;
+			init[i].flags |= CLK_DONT_HOLD_STATE;
+			hw->init = &init[i];
+		}
+	}
+
 	return qcom_cc_really_probe(&pdev->dev, &gcc_sm8250_desc, regmap);
 }
 

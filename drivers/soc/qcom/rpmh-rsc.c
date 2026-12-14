@@ -25,6 +25,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#ifndef __GENKSYMS__
+#include <linux/suspend.h>
+#endif
 #include <linux/wait.h>
 
 #include <clocksource/arm_arch_timer.h>
@@ -832,6 +835,44 @@ exit:
 	writel_relaxed(hi, drv->base + RSC_DRV_CTL_TCS_DATA_HI);
 }
 
+/* One APPS RSC on psyche. Count decisions only during system suspend. */
+static struct rsc_drv *psyche_apps;
+static u32 psyche_solver;
+static atomic_t psyche_pre_off, psyche_busy, psyche_ok, psyche_err;
+
+static bool psyche_rsc_reject(struct rsc_drv *drv)
+{
+	bool count = drv == psyche_apps && pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+	int ret;
+
+	if (count)
+		atomic_inc(&psyche_pre_off);
+	if (rpmh_rsc_ctrlr_is_busy(drv)) {
+		if (count)
+			atomic_inc(&psyche_busy);
+		return true;
+	}
+	ret = rpmh_flush(&drv->client);
+	if (count)
+		atomic_inc(ret ? &psyche_err : &psyche_ok);
+	return ret != 0;
+}
+
+static int psyche_rsc_pm(struct notifier_block *nb, unsigned long event, void *data)
+{
+	if (event == PM_SUSPEND_PREPARE) {
+		atomic_set(&psyche_pre_off, 0);
+		atomic_set(&psyche_busy, 0);
+		atomic_set(&psyche_ok, 0);
+		atomic_set(&psyche_err, 0);
+	} else if (event == PM_POST_SUSPEND) {
+		pr_info("psyche_rpmh solver_mode=%u pre_off=%d busy_rej=%d flush_ok=%d flush_err=%d\n",
+			psyche_solver, atomic_read(&psyche_pre_off), atomic_read(&psyche_busy),
+			atomic_read(&psyche_ok), atomic_read(&psyche_err));
+	}
+	return NOTIFY_OK;
+}
+
 /**
  * rpmh_rsc_cpu_pm_callback() - Check if any of the AMCs are busy.
  * @nfb:    Pointer to the notifier block in struct rsc_drv.
@@ -893,7 +934,7 @@ static int rpmh_rsc_cpu_pm_callback(struct notifier_block *nfb,
 	 * CPU.
 	 */
 	if (spin_trylock(&drv->lock)) {
-		if (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client))
+		if (psyche_rsc_reject(drv))
 			ret = NOTIFY_BAD;
 		spin_unlock(&drv->lock);
 	} else {
@@ -938,7 +979,7 @@ static int rpmh_rsc_pd_callback(struct notifier_block *nfb,
 
 	/* We don't need to lock as genpd on/off are serialized */
 	if ((action == GENPD_NOTIFY_PRE_OFF) &&
-	    (rpmh_rsc_ctrlr_is_busy(drv) || rpmh_flush(&drv->client)))
+	    psyche_rsc_reject(drv))
 		return NOTIFY_BAD;
 
 	return NOTIFY_OK;
@@ -1126,6 +1167,13 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	if (ret && pdev->dev.pm_domain) {
 		dev_pm_genpd_remove_notifier(&pdev->dev);
 		pm_runtime_disable(&pdev->dev);
+	}
+
+	if (!ret && of_machine_is_compatible("xiaomi,psyche") &&
+	    !strcmp(drv->name, "apps_rsc")) {
+		psyche_solver = solver_config;
+		psyche_apps = drv;
+		pm_notifier(psyche_rsc_pm, 0);
 	}
 
 	return ret;

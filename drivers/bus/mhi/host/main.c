@@ -13,6 +13,10 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
+#ifndef __GENKSYMS__
+#include <linux/of.h>
+#include <linux/pci.h>
+#endif
 #include <linux/slab.h>
 #include "internal.h"
 #include "trace.h"
@@ -484,6 +488,8 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
 static DEFINE_MUTEX(psyche_mhi_poll_lock);
 static struct mhi_controller *psyche_poll_cntrl;
 static bool psyche_poll_paused;
+static bool psyche_trace_m3_exit;
+static unsigned int psyche_m3_exit_polls;
 static bool psyche_sbl_queued;
 static bool psyche_amss_queued;
 static bool psyche_link_lost_logged;
@@ -518,6 +524,9 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 
 	mutex_lock(&psyche_mhi_poll_lock);
 	mhi_cntrl = psyche_poll_cntrl;
+	if (psyche_trace_m3_exit && mhi_cntrl &&
+	    READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M3_EXIT)
+		psyche_m3_exit_polls++;
 	if (!mhi_cntrl || psyche_poll_paused || !mhi_cntrl->mhi_ctxt ||
 	    !MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state) ||
 	    MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
@@ -700,10 +709,147 @@ void psyche_mhi_er_poll_pause(struct mhi_controller *mhi_cntrl)
 	mutex_unlock(&psyche_mhi_poll_lock);
 }
 
+static bool psyche_sdx55m_controller(struct mhi_controller *cntrl)
+{
+	struct device *dev = cntrl->cntrl_dev;
+
+	/* Mirror psyche_is_sdx55m() without depending on the PCI module. */
+	return dev_is_pci(dev) && to_pci_dev(dev)->vendor == PCI_VENDOR_ID_QCOM &&
+	       to_pci_dev(dev)->device == 0x0306 &&
+	       of_machine_is_compatible("xiaomi,psyche");
+}
+
+/* Compare DMA addresses, never dereference a device-provided pointer. */
+static u64 psyche_ring_addr(struct mhi_ring *ring, void *ptr)
+{
+	void *base = READ_ONCE(ring->base);
+
+	if (!base || !ptr || (unsigned long)ptr - (unsigned long)base >= ring->len)
+		return 0;
+	return ring->iommu_base + (ptr - base);
+}
+
+void psyche_mhi_sleep_diag(struct mhi_controller *cntrl, const char *stage)
+{
+	struct device *dev = cntrl->cntrl_dev;
+	u64 rp[4], wp[4], hw[2], now;
+	bool sfr;
+	int i;
+
+	if (!psyche_sdx55m_controller(cntrl) || strcmp(dev_name(dev), "0002:01:00.0") ||
+	    !cntrl->mhi_ctxt || !cntrl->mhi_ctxt->er_ctxt || !cntrl->mhi_event ||
+	    !cntrl->mhi_chan || cntrl->max_chan < 12 || cntrl->total_ev_rings < 2)
+		return;
+
+	now = ktime_get_boottime_ns();
+	dma_rmb();
+	sfr = psyche_sfr_buf && READ_ONCE(psyche_sfr_buf[0]);
+	for (i = 0; i < 4; i++) {
+		struct mhi_ring *r;
+
+		if (i < 2) {
+			r = &cntrl->mhi_event[i].ring;
+			hw[i] = le64_to_cpu(cntrl->mhi_ctxt->er_ctxt[i].rp);
+		} else {
+			r = &cntrl->mhi_chan[10 + i - 2].tre_ring;
+		}
+		rp[i] = psyche_ring_addr(r, READ_ONCE(r->rp));
+		wp[i] = psyche_ring_addr(r, READ_ONCE(r->wp));
+	}
+
+	dev_info(dev, "%s ns=%llu sfr=%u pending=%d dev_wake=%d UL10 rp/wp=%llx/%llx DL11=%llx/%llx ER0 hw_rp/sw_rp/wp=%llx/%llx/%llx ER1=%llx/%llx/%llx\n",
+		 stage, now, sfr, atomic_read(&cntrl->pending_pkts),
+		 atomic_read(&cntrl->dev_wake), rp[2], wp[2], rp[3], wp[3],
+		 hw[0], rp[0], wp[0], hw[1], rp[1], wp[1]);
+}
+
+bool psyche_mhi_trace_modem(struct mhi_controller *cntrl)
+{
+	return psyche_sdx55m_controller(cntrl) &&
+	       !strcmp(dev_name(cntrl->cntrl_dev), "0002:01:00.0");
+}
+
+/* Copy under pm_lock immediately before the M0 write. Print after unlock. */
+void psyche_mhi_pre_m0(char *reason)
+{
+	dma_rmb();
+	if (psyche_sfr_buf && READ_ONCE(psyche_sfr_buf[0])) {
+		dma_rmb();
+		memcpy(reason, psyche_sfr_buf, 64);
+		reason[64] = 0;
+	} else {
+		reason[0] = 0;
+	}
+}
+
+/* Private to the MHI core (pm.c). */
+void psyche_mhi_resume_diag(struct mhi_controller *cntrl, bool ok);
+
+void psyche_mhi_resume_diag(struct mhi_controller *cntrl, bool ok)
+{
+	struct device *dev = cntrl->cntrl_dev;
+	struct pci_dev *pdev, *bridge;
+	u16 vendor = 0xffff, cmd = 0xffff, pmcsr = 0xffff, link = 0;
+	unsigned int polls;
+	u32 ctrl, status;
+	bool up;
+
+	if (!psyche_sdx55m_controller(cntrl))
+		return;
+
+	mutex_lock(&psyche_mhi_poll_lock);
+	polls = psyche_trace_m3_exit ? psyche_m3_exit_polls : 0;
+	psyche_trace_m3_exit = false;
+	mutex_unlock(&psyche_mhi_poll_lock);
+
+	if (ok) {
+		dev_info(dev, "sdx55m M3->M0 complete polls=%u\n", polls);
+		return;
+	}
+
+	pdev = to_pci_dev(dev);
+	bridge = pci_upstream_bridge(pdev);
+	up = bridge && !pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &link) &&
+	     link != 0xffff && (link & PCI_EXP_LNKSTA_DLLLA) &&
+	     !(link & PCI_EXP_LNKSTA_LT);
+	if (up && !pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor) &&
+	    vendor == pdev->vendor) {
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (pdev->pm_cap)
+			pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
+	}
+	dev_err(dev, "sdx55m M0 failed polls=%u vendor=%04x CMD=%04x PMCSR=%04x LNKSTA=%04x\n",
+		polls, vendor, cmd, pmcsr, link);
+
+	if (cntrl->mhi_ctxt && cntrl->mhi_ctxt->er_ctxt && cntrl->mhi_event &&
+	    cntrl->total_ev_rings && cntrl->mhi_event[0].ring.base) {
+		struct mhi_ring *ring = &cntrl->mhi_event[0].ring;
+		dma_addr_t hw = le64_to_cpu(cntrl->mhi_ctxt->er_ctxt[0].rp);
+		dma_addr_t rp = ring->iommu_base + (READ_ONCE(ring->rp) - ring->base);
+		dma_addr_t wp = ring->iommu_base + (READ_ONCE(ring->wp) - ring->base);
+
+		dev_err(dev, "ER0 hw_rp=%pad sw_rp=%pad wp=%pad\n", &hw, &rp, &wp);
+	}
+
+	/* Never probe an inaccessible BAR just to collect diagnostics. */
+	if (!up || vendor == 0xffff || vendor != pdev->vendor || cmd == 0xffff ||
+	    !(cmd & PCI_COMMAND_MEMORY) ||
+	    (pdev->pm_cap && (pmcsr & PCI_PM_CTRL_STATE_MASK)) ||
+	    !cntrl->regs || !cntrl->bhi)
+		return;
+
+	if (!mhi_read_reg(cntrl, cntrl->regs, MHICTRL, &ctrl) &&
+	    !mhi_read_reg(cntrl, cntrl->regs, MHISTATUS, &status))
+		dev_err(dev, "MHICTRL=%08x MHISTATUS=%08x EE=%d\n",
+			ctrl, status, mhi_get_exec_env(cntrl));
+}
+
 void psyche_mhi_er_poll_resume(struct mhi_controller *mhi_cntrl)
 {
 	mutex_lock(&psyche_mhi_poll_lock);
 	if (psyche_poll_cntrl == mhi_cntrl) {
+		psyche_trace_m3_exit = psyche_sdx55m_controller(mhi_cntrl);
+		psyche_m3_exit_polls = 0;
 		WRITE_ONCE(psyche_poll_paused, false);
 		WRITE_ONCE(psyche_last_active_jiffies, jiffies);
 		psyche_last_ee_poll_jiffies = 0;

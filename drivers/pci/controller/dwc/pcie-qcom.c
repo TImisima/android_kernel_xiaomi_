@@ -27,6 +27,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/kernel_stat.h>
 #include <linux/platform_device.h>
 #include <linux/phy/pcie.h>
 #include <linux/phy/phy.h>
@@ -294,6 +295,8 @@ struct qcom_pcie {
 	struct list_head ports;
 	bool suspended;
 	struct gpio_desc *wake_gpio;
+	int diag_wake_irq;
+	unsigned int diag_irq_count;
 	bool use_pm_opp;
 };
 
@@ -1993,6 +1996,9 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 						 wake_irq, ret);
 				} else {
 					device_init_wakeup(dev, true);
+					if (of_machine_is_compatible("xiaomi,psyche") &&
+					    !strcmp(dev_name(dev), "1c10000.pcie"))
+						pcie->diag_wake_irq = wake_irq;
 					dev_info(dev, "registered PCIe WAKE# IRQ %d (raw=%d)\n",
 						 wake_irq,
 						 gpiod_get_raw_value_cansleep(pcie->wake_gpio));
@@ -2016,6 +2022,64 @@ err_pm_runtime_put:
 	pm_runtime_disable(dev);
 
 	return ret;
+}
+
+static void psyche_pcie_wake_diag(struct qcom_pcie *pcie, bool resume)
+{
+	struct device *dev = pcie->pci->dev;
+	int irq = pcie->diag_wake_irq;
+	unsigned int count = 0;
+	u16 link = 0xffff, ctl = 0xffff, pmcsr = 0xffff, vendor;
+	struct pci_dev *rp, *ep;
+	u32 l1ctl = ~0U;
+	bool wifi, up;
+	int wake = -1;
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !of_machine_is_compatible("xiaomi,psyche"))
+		return;
+
+	wifi = !strcmp(dev_name(dev), "1c00000.pcie");
+	if (!wifi && strcmp(dev_name(dev), "1c10000.pcie"))
+		return;
+
+	if (pcie->wake_gpio)
+		wake = gpiod_get_raw_value(pcie->wake_gpio);
+	if (irq > 0)
+		count = kstat_irqs_usr(irq);
+	if (!resume)
+		pcie->diag_irq_count = count;
+
+	/* Host deinit also removes DBI access. */
+	up = !pcie->suspended && dw_pcie_link_up(pcie->pci);
+	if (!up)
+		goto report;
+
+	rp = pci_get_slot(pcie->pci->pp.bridge->bus, PCI_DEVFN(0, 0));
+	if (!rp)
+		goto report;
+
+	pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &ctl);
+	if (rp->l1ss)
+		pci_read_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1, &l1ctl);
+	if (rp->subordinate && !pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &link) &&
+	    link != 0xffff && (link & PCI_EXP_LNKSTA_DLLLA) &&
+	    !(link & PCI_EXP_LNKSTA_LT) && dw_pcie_link_up(pcie->pci)) {
+		ep = pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0));
+		if (ep && !strcmp(pci_name(ep), wifi ? "0000:01:00.0" : "0002:01:00.0") &&
+		    ep->vendor == PCI_VENDOR_ID_QCOM && ep->device == (wifi ? 0x1101 : 0x0306) &&
+		    ep->pm_cap && !pci_read_config_word(ep, PCI_VENDOR_ID, &vendor) &&
+		    vendor == ep->vendor)
+			pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pmcsr);
+		pci_dev_put(ep);
+	}
+	pci_dev_put(rp);
+
+report:
+	dev_info(dev, "%s_noirq ns=%llu link_up=%d suspended=%d WAKE#=%d irq=%d delta=%u first_wake=%u LNKSTA=%04x LNKCTL=%04x L1SS_CTL1=%08x PMCSR=%04x\n",
+		 resume ? "resume" : "suspend", ktime_get_boottime_ns(), up, pcie->suspended,
+		 wake, irq, count - pcie->diag_irq_count, resume ? pm_wakeup_irq() : 0,
+		 link, ctl, l1ctl, pmcsr);
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
@@ -2065,6 +2129,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		qcom_pcie_host_deinit(&pcie->pci->pp);
 		pcie->suspended = true;
 	}
+	psyche_pcie_wake_diag(pcie, false);
 
 	/*
 	 * Only disable CPU-PCIe interconnect path if the suspend is non-S2RAM.
@@ -2110,6 +2175,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		pcie->suspended = false;
 	}
 
+	psyche_pcie_wake_diag(pcie, true);
 	qcom_pcie_icc_opp_update(pcie);
 
 	return 0;

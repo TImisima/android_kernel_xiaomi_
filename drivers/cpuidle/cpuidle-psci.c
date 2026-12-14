@@ -22,6 +22,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#ifndef __GENKSYMS__
+#include <linux/suspend.h>
+#endif
 #include <linux/syscore_ops.h>
 
 #include <asm/cpuidle.h>
@@ -46,6 +49,28 @@ struct psci_cpuidle_domain_state {
 static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
 static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
 static bool psci_cpuidle_use_syscore;
+
+/* SM8250 cluster-sleep-0, distinct from the per-CPU 0x40000004. */
+#define PSYCHE_CLUSTER_SLEEP	0x4100c244
+static bool psyche_psci_diag;
+static atomic_t psyche_selected, psyche_enter, psyche_reject, psyche_cpu_only;
+
+static int psyche_psci_pm(struct notifier_block *nb, unsigned long event, void *data)
+{
+	if (event == PM_SUSPEND_PREPARE) {
+		atomic_set(&psyche_selected, 0);
+		atomic_set(&psyche_enter, 0);
+		atomic_set(&psyche_reject, 0);
+		atomic_set(&psyche_cpu_only, 0);
+	} else if (event == PM_POST_SUSPEND) {
+		pr_info("psyche_psci osi_enabled=%u cluster_state=%#x selected=%d enter_ok=%d rejected=%d cpu_only=%d\n",
+			psci_cpuidle_use_syscore, PSYCHE_CLUSTER_SLEEP,
+			atomic_read(&psyche_selected), atomic_read(&psyche_enter),
+			atomic_read(&psyche_reject), atomic_read(&psyche_cpu_only));
+	}
+	return NOTIFY_OK;
+}
+
 
 void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
 			   u32 state)
@@ -89,9 +114,14 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
 	if (ds->state)
 		state = ds->state;
 
+	if (s2idle && psyche_psci_diag)
+		atomic_inc(state == PSYCHE_CLUSTER_SLEEP ? &psyche_selected : &psyche_cpu_only);
+
 	trace_psci_domain_idle_enter(dev->cpu, state, s2idle);
 	ret = psci_cpu_suspend_enter(state) ? -1 : idx;
 	trace_psci_domain_idle_exit(dev->cpu, state, s2idle);
+	if (s2idle && psyche_psci_diag && state == PSYCHE_CLUSTER_SLEEP)
+		atomic_inc(ret < 0 ? &psyche_reject : &psyche_enter);
 
 	if (s2idle)
 		dev_pm_genpd_resume(pd_dev);
@@ -443,6 +473,10 @@ static int psci_cpuidle_probe(struct faux_device *fdev)
 
 	psci_idle_init_syscore();
 	psci_idle_init_cpuhp();
+	if (of_machine_is_compatible("xiaomi,psyche")) {
+		psyche_psci_diag = true;
+		pm_notifier(psyche_psci_pm, 0);
+	}
 	return 0;
 
 out_fail:

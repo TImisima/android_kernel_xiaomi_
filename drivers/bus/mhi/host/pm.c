@@ -913,6 +913,7 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 		return -EIO;
 	}
 
+	psyche_mhi_sleep_diag(mhi_cntrl, "pre_M3");
 	write_lock_irq(&mhi_cntrl->pm_lock);
 
 	if (atomic_read(&mhi_cntrl->dev_wake) ||
@@ -959,13 +960,20 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 	}
 
 	psyche_mhi_er_poll_pause(mhi_cntrl);
+	psyche_mhi_sleep_diag(mhi_cntrl, "post_M3");
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mhi_pm_suspend);
 
+/* Internal to mhi.o, implemented beside the event poller in main.c. */
+void psyche_mhi_resume_diag(struct mhi_controller *cntrl, bool ok);
+
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 {
+	char reason[65];
+	bool sampled;
+	u64 stamp;
 	struct mhi_chan *itr, *tmp;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	enum mhi_pm_state cur_state;
@@ -996,6 +1004,7 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 		mutex_unlock(&itr->mutex);
 	}
 
+	sampled = psyche_mhi_trace_modem(mhi_cntrl);
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT);
 	if (cur_state != MHI_PM_M3_EXIT) {
@@ -1008,10 +1017,17 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 	}
 
 	/* Set MHI to M0 and wait for completion */
+	if (sampled) {
+		psyche_mhi_pre_m0(reason);
+		stamp = ktime_get_boottime_ns();
+	}
 	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M0);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
 
 	psyche_mhi_er_poll_resume(mhi_cntrl);
+	if (sampled)
+		dev_info(dev, "ns=%llu pre_m0_sfr=%u reason=%.64s\n",
+			 stamp, !!reason[0], reason);
 
 	ret = wait_event_timeout(mhi_cntrl->state_event,
 				 mhi_cntrl->dev_state == MHI_STATE_M0 ||
@@ -1020,6 +1036,7 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
 
 	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+		psyche_mhi_resume_diag(mhi_cntrl, false);
 		dev_err(dev,
 			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
 			mhi_state_str(mhi_cntrl->dev_state),
@@ -1027,6 +1044,7 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 		return -EIO;
 	}
 
+	psyche_mhi_resume_diag(mhi_cntrl, true);
 	return 0;
 }
 

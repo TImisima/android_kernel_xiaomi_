@@ -5,6 +5,10 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/wwan.h>
+#include <linux/of.h>
+#include <linux/pci.h>
+#include <linux/pm_wakeup.h>
+#include <linux/unaligned.h>
 
 /* MHI wwan flags */
 enum mhi_wwan_flags {
@@ -36,7 +40,47 @@ struct mhi_wwan_dev {
 	 * decremented on data queueing and incremented on data release.
 	 */
 	unsigned int rx_budget;
+	bool is_psyche_efs;
+	struct wakeup_source *efs_ws;
+	u64 last_rx_ns, last_tx_ns;
+	u32 rx_pkts, tx_pkts;
+	u32 last_rx_cmd, last_tx_cmd;
 };
+
+/* Only report a plausible Sahara header. Raw file blocks are private. */
+static u32 psyche_efs_cmd(const struct sk_buff *skb)
+{
+	u32 cmd;
+
+	if (skb_headlen(skb) < 4)
+		return 0;
+	cmd = get_unaligned_le32(skb->data);
+	if (!cmd || cmd > 0x20 || skb_headlen(skb) < 8 ||
+	    get_unaligned_le32(skb->data + 4) != skb->len)
+		return 0;
+	return cmd;
+}
+
+static void psyche_efs_activity(struct mhi_wwan_dev *priv, bool rx, u32 cmd, size_t len)
+{
+	u64 now = ktime_get_boottime_ns();
+	u32 count;
+
+	__pm_wakeup_event(priv->efs_ws, 5000);
+	if (rx) {
+		priv->last_rx_ns = now;
+		priv->last_rx_cmd = cmd;
+		count = ++priv->rx_pkts;
+	} else {
+		priv->last_tx_ns = now;
+		priv->last_tx_cmd = cmd;
+		count = ++priv->tx_pkts;
+	}
+
+	dev_info_ratelimited(&priv->mhi_dev->dev,
+			     "EFS ns=%llu %s cmd=%#x len=%zu count=%u\n",
+			     now, rx ? "DL11" : "UL10", cmd, len, count);
+}
 
 /* Increment RX budget and schedule RX refill if necessary */
 static void mhi_wwan_rx_budget_inc(struct mhi_wwan_dev *mhiwwan)
@@ -141,6 +185,8 @@ static void mhi_wwan_ctrl_stop(struct wwan_port *port)
 
 static int mhi_wwan_ctrl_tx(struct wwan_port *port, struct sk_buff *skb)
 {
+	u32 cmd = 0;
+	size_t len = skb->len;
 	struct mhi_wwan_dev *mhiwwan = wwan_port_get_drvdata(port);
 	int ret;
 
@@ -150,9 +196,15 @@ static int mhi_wwan_ctrl_tx(struct wwan_port *port, struct sk_buff *skb)
 	if (!test_bit(MHI_WWAN_UL_CAP, &mhiwwan->flags))
 		return -EOPNOTSUPP;
 
+	/* DMA owns the skb as soon as queueing succeeds. */
+	if (mhiwwan->is_psyche_efs && len)
+		cmd = psyche_efs_cmd(skb);
+
 	/* Queue the packet for MHI transfer and check fullness of the queue */
 	spin_lock_bh(&mhiwwan->tx_lock);
 	ret = mhi_queue_skb(mhiwwan->mhi_dev, DMA_TO_DEVICE, skb, skb->len, MHI_EOT);
+	if (!ret && mhiwwan->is_psyche_efs && len)
+		psyche_efs_activity(mhiwwan, false, cmd, len);
 	if (mhi_queue_is_full(mhiwwan->mhi_dev, DMA_TO_DEVICE))
 		wwan_port_txoff(port);
 	spin_unlock_bh(&mhiwwan->tx_lock);
@@ -181,6 +233,12 @@ static void mhi_ul_xfer_cb(struct mhi_device *mhi_dev,
 
 	/* There is likely new slot available in the MHI queue, re-allow TX */
 	spin_lock_bh(&mhiwwan->tx_lock);
+	/* Count each packet once at submit, extend its guard on completion. */
+	if (mhiwwan->is_psyche_efs && !mhi_result->transaction_status &&
+	    mhi_result->bytes_xferd) {
+		__pm_wakeup_event(mhiwwan->efs_ws, 5000);
+		mhiwwan->last_tx_ns = ktime_get_boottime_ns();
+	}
 	if (!mhi_queue_is_full(mhiwwan->mhi_dev, DMA_TO_DEVICE))
 		wwan_port_txon(port);
 	spin_unlock_bh(&mhiwwan->tx_lock);
@@ -204,6 +262,8 @@ static void mhi_dl_xfer_cb(struct mhi_device *mhi_dev,
 
 	/* MHI core does not update skb->len, do it before forward */
 	skb_put(skb, mhi_result->bytes_xferd);
+	if (mhiwwan->is_psyche_efs && !mhi_result->transaction_status && skb->len)
+		psyche_efs_activity(mhiwwan, true, psyche_efs_cmd(skb), skb->len);
 	wwan_port_rx(port, skb);
 
 	/* Do not increment rx budget nor refill RX buffers now, wait for the
@@ -233,12 +293,29 @@ static int mhi_wwan_ctrl_probe(struct mhi_device *mhi_dev,
 	if (mhi_dev->ul_chan)
 		set_bit(MHI_WWAN_UL_CAP, &mhiwwan->flags);
 
+	if (id->driver_data == WWAN_PORT_FASTBOOT && !strcmp(id->chan, "EFS") &&
+	    mhi_dev->ul_chan_id == 10 && mhi_dev->dl_chan_id == 11 &&
+	    dev_is_pci(cntrl->cntrl_dev) &&
+	    to_pci_dev(cntrl->cntrl_dev)->vendor == PCI_VENDOR_ID_QCOM &&
+	    to_pci_dev(cntrl->cntrl_dev)->device == 0x0306 &&
+	    of_machine_is_compatible("xiaomi,psyche")) {
+		mhiwwan->efs_ws = wakeup_source_register(&mhi_dev->dev, "psyche_mhi_efs");
+		if (!mhiwwan->efs_ws) {
+			kfree(mhiwwan);
+			return -ENOMEM;
+		}
+		mhiwwan->is_psyche_efs = true;
+	}
+
 	dev_set_drvdata(&mhi_dev->dev, mhiwwan);
 
 	/* Register as a wwan port, id->driver_data contains wwan port type */
 	port = wwan_create_port(&cntrl->mhi_dev->dev, id->driver_data,
 				&wwan_pops, NULL, mhiwwan);
 	if (IS_ERR(port)) {
+		dev_set_drvdata(&mhi_dev->dev, NULL);
+		if (mhiwwan->efs_ws)
+			wakeup_source_unregister(mhiwwan->efs_ws);
 		kfree(mhiwwan);
 		return PTR_ERR(port);
 	}
@@ -253,6 +330,8 @@ static void mhi_wwan_ctrl_remove(struct mhi_device *mhi_dev)
 	struct mhi_wwan_dev *mhiwwan = dev_get_drvdata(&mhi_dev->dev);
 
 	wwan_remove_port(mhiwwan->wwan_port);
+	if (mhiwwan->efs_ws)
+		wakeup_source_unregister(mhiwwan->efs_ws);
 	kfree(mhiwwan);
 }
 
