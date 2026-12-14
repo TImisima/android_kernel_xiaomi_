@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * alioth stage 0: OFFLINE memory-layout validation only, NOT a bootable board.
+ * Start from SM8250 resources, never include psyche's panel/touch/charging DT.
+ * Remote processors remain disabled until firmware and power are validated.
+ * Unverified upstream reservations remain as-is; this is not a complete map.
+ */
+/dts-v1/;
+
+#include "sm8250.dtsi"
+#include "pm8150.dtsi"
+
+/delete-node/ &slpi_mem;
+/delete-node/ &adsp_mem;
+/delete-node/ &spss_mem;
+/delete-node/ &cdsp_secure_heap;
+
+/ {
+	model = "Xiaomi Redmi K40 (alioth) - offline stage 0";
+	compatible = "xiaomi,alioth", "qcom,sm8250";
+	qcom,msm-id = <0x164 0x20000 0x164 0x20001>;
+	qcom,board-id = <44 0>;
+
+	reserved-memory {
+		/* Fixed PIL regions verified against target boot-time layout. */
+		slpi_mem: memory@88c00000 {
+			reg = <0 0x88c00000 0 0x2f00000>;
+			no-map;
+		};
+		adsp_mem: memory@8bb00000 {
+			reg = <0 0x8bb00000 0 0x2500000>;
+			no-map;
+		};
+		spss_mem: memory@8e000000 {
+			reg = <0 0x8e000000 0 0x100000>;
+			no-map;
+		};
+		cdsp_secure_heap: memory@8e100000 {
+			reg = <0 0x8e100000 0 0x4600000>;
+			no-map;
+		};
+		/* Preserve the target's 4 MiB console/pmsg split. */
+		ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0 0xb0000000 0 0x400000>;
+			console-size = <0x200000>;
+			pmsg-size = <0x200000>;
+		};
+		memory@b0400000 {
+			reg = <0 0xb0400000 0 0x1000000>;
+			no-map;
+		};
+	};
+};
+
+/* No K11A/FTS driver yet; do not accidentally bind psyche hardware. */
+&mdss { status = "disabled"; };
+&gpu { status = "disabled"; };
+&gmu { status = "disabled"; };
+&adsp { status = "disabled"; };
+&cdsp { status = "disabled"; };
+&slpi { status = "disabled"; };
+&venus { status = "disabled"; };
+&camss { status = "disabled"; };
+&pcie0 { status = "disabled"; };
+&pcie1 { status = "disabled"; };
+&pcie2 { status = "disabled"; };
+&spi4 { status = "disabled"; };

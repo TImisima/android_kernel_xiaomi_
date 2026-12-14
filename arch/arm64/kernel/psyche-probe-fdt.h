@@ -36,11 +36,22 @@ static phys_addr_t __init psyche_prepare_probe_fdt(const void *firmware)
 {
 	void *tree = psyche_probe_tree;
 	int chosen, placeholder, index, memory_nodes = 0;
-	const fdt32_t *msm_id;
-	int len;
+	const fdt32_t *msm_id, *firmware_board, *embedded_board;
+	int len, board_len;
 
 	if (!firmware || fdt_node_check_compatible(firmware, 0, "qcom,kona"))
 		return 0;
+	/* Same SoC does not mean same board: never give alioth the psyche DT. */
+	if (fdt_check_header(psyche_probe_dtb))
+		return 0;
+	firmware_board = fdt_getprop(firmware, 0, "qcom,board-id", &len);
+	embedded_board = fdt_getprop(psyche_probe_dtb, 0, "qcom,board-id",
+				     &board_len);
+	if (!firmware_board || !embedded_board || len != 2 * sizeof(fdt32_t) ||
+	    board_len != len || memcmp(firmware_board, embedded_board, len)) {
+		pr_warn("Embedded probe DT: board-id mismatch or missing; keeping firmware DT\n");
+		return 0;
+	}
 	msm_id = fdt_getprop(firmware, 0, "qcom,msm-id", &len);
 	if (!msm_id || len < sizeof(*msm_id) || fdt32_to_cpu(*msm_id) != 0x164)
 		return 0;
