@@ -30,7 +30,7 @@ struct alioth_ft {
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 	struct gpio_desc *reset;
-	struct regulator_bulk_data supplies[3];
+	struct regulator_bulk_data supplies[2];
 	struct mutex lock;
 	/* kmalloc-backed buffers, never stack buffers, for SPI DMA. */
 	u8 tx[FT_FRAME_LEN] __aligned(ARCH_DMA_MINALIGN);
@@ -237,9 +237,9 @@ static int alioth_ft_probe(struct spi_device *spi)
 	ts->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(ts->reset))
 		return dev_err_probe(dev, PTR_ERR(ts->reset), "reset GPIO\n");
-	ts->supplies[0].supply = "vio";
-	ts->supplies[1].supply = "lab";
-	ts->supplies[2].supply = "ibb";
+	/* Public downstream alioth-sm8250.dtsi and focaltech_core.c agree. */
+	ts->supplies[0].supply = "vdd";
+	ts->supplies[1].supply = "vcc_i2c";
 	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ts->supplies), ts->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "touch power rails\n");

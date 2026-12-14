@@ -21,9 +21,13 @@ Original driver authors and GPL-2.0-only notices are preserved in each file.
 - Validates slot IDs, duplicate IDs, event types and active count before reporting.
 - Requires application ID 0x5652. No ROM entry, firmware upload, ID bypass,
   forced regulator power cycle or panel-follower support is implemented.
-- Gets interrupt polarity from DT; requires a reset descriptor using correct
-  logical polarity and explicit vio/lab/ibb supplies. Shared bias rails and
-  real reset polarity must be checked before enabling this driver in a DT.
+- Gets interrupt polarity from DT. Uses two explicit supplies, vdd and vcc_i2c,
+  matching public downstream alioth-sm8250.dtsi and focaltech_core.c at
+  AstideLabs/android_kernel_xiaomi_sm8250 commit
+  4e1230f38b8379ca08cc70d2ac04b56d1dd50970 (L10C / L1C respectively).
+  That driver's fts_reset_proc drives TLMM33 physically low then high; this
+  candidate therefore requires reset-gpios with GPIO_ACTIVE_LOW. No active
+  DT node is installed yet. Reference vio/lab/ibb names are not retained.
 - Suspends using register 0xa5 value 0x03, synchronizes IRQ handling, releases
   slots and verifies application ID after resume reset. Runtime behavior and
   persistent-error slot recovery remain to be tested on hardware.
