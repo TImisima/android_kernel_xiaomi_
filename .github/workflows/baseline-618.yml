@@ -1,0 +1,87 @@
+name: 6.18.32 baseline validation (NOT an alioth flash build)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [alioth-6.18-bringup]
+    paths:
+      - '.github/workflows/baseline-618.yml'
+      - 'build-psyche.sh'
+      - 'psyche/**'
+      - 'arch/**'
+      - 'drivers/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-618-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compile-reference:
+    name: Reference psyche baseline — not for K40 flashing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      JOBS: '4'
+      KBUILD_BUILD_USER: community-builder
+      KBUILD_BUILD_HOST: github-actions
+      KBUILD_BUILD_TIMESTAMP: 'Mon Dec 14 00:00:00 UTC 2026'
+    steps:
+      - name: Checkout exact source revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 llvm-18 lld-18 flex bison libssl-dev libelf-dev bc python3 device-tree-compiler dwarves cpio kmod rsync zstd lz4 gcc-aarch64-linux-gnu
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Record provenance and build warning
+        run: |
+          mkdir -p out
+          git rev-parse HEAD | tee out/source-commit.txt
+          clang --version | tee out/toolchain.txt
+          df -h .
+          echo 'This job validates the unported Xiaomi 12X reference baseline.' | tee out/NOT-FOR-ALIOTH-FLASHING.txt
+          echo 'No boot image, AnyKernel ZIP, DTBO replacement or K40 compatibility claim is produced.' | tee -a out/NOT-FOR-ALIOTH-FLASHING.txt
+          echo '### Reference baseline only — DO NOT FLASH ON K40' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile reference Image, DTB and modules
+        shell: bash
+        env:
+          CROSS_COMPILE: aarch64-linux-gnu-
+        run: |
+          set -o pipefail
+          bash ./build-psyche.sh 2>&1 | tee out/build.log
+      - name: Collect build diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          for name in build.log source-commit.txt toolchain.txt NOT-FOR-ALIOTH-FLASHING.txt dtc-warnings.txt; do
+            if [ -f "out/$name" ]; then cp "out/$name" diagnostics/; fi
+          done
+          if [ -f out/kernel/.config ]; then cp out/kernel/.config diagnostics/effective.config; fi
+          if [ -f out/kernel/include/config/kernel.release ]; then cp out/kernel/include/config/kernel.release diagnostics/; fi
+          if [ -f out/kernel/Module.symvers ]; then cp out/kernel/Module.symvers diagnostics/; fi
+          git status --short > diagnostics/worktree-status.txt
+      - name: Upload diagnostics even if compilation fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-diagnostics-${{ github.run_number }}
+          path: diagnostics/
+          retention-days: 14
+      - name: Upload reference-only outputs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSYCHE-REFERENCE-NOT-FOR-K40-${{ github.run_number }}
+          path: |
+            out/Image
+            out/sm8250-xiaomi-psyche-6.18*.dtb
+            out/modules/
+            out/NOT-FOR-ALIOTH-FLASHING.txt
+          if-no-files-found: error
+          retention-days: 7
