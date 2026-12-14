@@ -16,6 +16,14 @@ Actions run [49258438205](https://github.com/TImisima/android_kernel_xiaomi_/act
 
 The `main` branch remains the upstream Xiaomi 12X (psyche) source snapshot. This development branch starts by testing whether that reference source and all external modules build reproducibly on Ubuntu 24.04 / LLVM 18. Its artifacts are explicitly labelled **PSYCHE REFERENCE — NOT FOR K40** and must not be flashed on alioth.
 
+## Alioth stage 1 (offline wiring candidate)
+
+Reference regression [49313319680](https://github.com/TImisima/android_kernel_xiaomi_/actions/runs/49313319680) passed at commit `953a2e7a15f9caace4bf74d00674ad5223e26eb4`. Both downloaded archive digests match GitHub; Image SHA256 is `3af72e54477ff26e94a5a122415870cd638af7eb2de02525acbad6200f30a8ed`, final DTB is unchanged, and all 93 module release markers agree. This is a build regression pass, not execution proof of the board-ID guard.
+
+`sm8250-xiaomi-alioth-stage1.dts` inherits stage 0 and adds candidate UFS/ICE resources and PM8150 rails; primary USB is restricted to high-speed peripheral mode. Resource and supply references come from the pinned public downstream `kona.dtsi`, `kona-mtp.dtsi`, `kona-regulators.dtsi`, and `kona-usb.dtsi`, translated to 6.18 driver names. ICE is consumer-owned MMIO (`std`/`ice`) with nine clock rates per OPP, supported by this tree's ICE driver. No psyche postprocessing script is used.
+
+Run `python3 alioth/validate_stage1.py` for DT compilation and static MMIO/clock/supply/voltage/non-overlap checks. These checks are **not** a full DT schema validation and cannot prove physical supply sequencing, regulator parent votes, reset behavior, USB PHY tuning, ICE key compatibility or encrypted userdata access. Display, touch, remoteproc, GPU and camera remain disabled. Full memory map and Android vendor ABI remain unresolved. No alioth Image, boot image, installer, userdata access or device flashing is performed.
+
 ## Pinned references
 
 - 6.18.32 source: `hanliu660-gif/android_kernel_xiaomi_psyche`, commit `cf192bbd054c0c05580c0e91381025edbe2c9e98`.
