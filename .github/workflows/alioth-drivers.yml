@@ -1,0 +1,95 @@
+name: Alioth experimental display and touch compile (DO NOT FLASH)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [alioth-6.18-bringup]
+    paths:
+      - 'alioth/experimental/**'
+      - '.github/workflows/alioth-drivers.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: alioth-drivers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ARCH: arm64
+      LLVM: '1'
+      CROSS_COMPILE: aarch64-linux-gnu-
+      LOCALVERSION: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install compilation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 llvm-18 lld-18 flex bison libssl-dev libelf-dev bc python3 gcc-aarch64-linux-gnu kmod
+          echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
+      - name: Download pinned successful baseline diagnostics
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/baseline out/diagnostics
+          gh api repos/TImisima/android_kernel_xiaomi_/actions/artifacts/16775364420/zip > out/baseline.zip
+          echo 'a32658945d318d1a1d31670a81bd7aaf1105c0eda30ff0677a4cffedb2a5a191  out/baseline.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          with ZipFile('out/baseline.zip') as z:
+              for name in ('effective.config', 'Module.symvers', 'source-commit.txt', 'kernel.release'):
+                  Path('out/baseline', name).write_bytes(z.read(name))
+          assert Path('out/baseline/source-commit.txt').read_text().strip() == 'a6ec10c3a51a6d6298d457c5a7a24e5baec91241'
+          PY
+      - name: Prepare matching 6.18.32 configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(make -s kernelversion)" = 6.18.32
+          mkdir -p out/kernel
+          cp out/baseline/effective.config out/kernel/.config
+          make O="$PWD/out/kernel" olddefconfig
+          cmp out/kernel/.config out/baseline/effective.config
+          make O="$PWD/out/kernel" -j4 modules_prepare
+          cp out/baseline/Module.symvers out/kernel/Module.symvers
+          cmp out/kernel/include/config/kernel.release out/baseline/kernel.release
+          git rev-parse HEAD > out/diagnostics/source-commit.txt
+          cp out/kernel/.config out/diagnostics/effective.config
+          clang --version > out/diagnostics/toolchain.txt
+          echo 'Compile-only candidate modules; no Alioth DT, boot image or hardware validation.' | tee out/diagnostics/DO-NOT-FLASH.txt
+      - name: Compile and link experimental modules with modpost
+        shell: bash
+        run: |
+          set -euo pipefail
+          make O="$PWD/out/kernel" M="$PWD/alioth/experimental" W=1 -j4 modules 2>&1 | tee out/diagnostics/build.log
+          test "$(find alioth/experimental -name '*.ko' | wc -l)" -eq 2
+          for module in alioth/experimental/*.ko; do
+            modinfo "$module" >> out/diagnostics/module-info.txt
+            test "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$(cat out/baseline/kernel.release)"
+          done
+          sha256sum alioth/experimental/*.ko > out/diagnostics/modules.sha256
+      - name: Upload compilation diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALIOTH-DRIVER-COMPILE-DIAGNOSTICS-${{ github.run_number }}
+          path: out/diagnostics/
+          retention-days: 14
+      - name: Upload compile-only modules
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALIOTH-EXPERIMENTAL-MODULES-DO-NOT-FLASH-${{ github.run_number }}
+          path: alioth/experimental/*.ko
+          if-no-files-found: error
+          retention-days: 14

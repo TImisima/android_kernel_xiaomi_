@@ -1,6 +1,12 @@
 # K40 / alioth 6.18.32 bring-up
 
-Status: reference baseline build **passed**; alioth stage-0 offline DT validation has been added. **No alioth-ready kernel or flash package exists on this branch yet.**
+Status: reference baseline and alioth stage-0/1 offline DT checks **passed**. Experimental panel/touch compilation is tracked in `alioth/experimental/`. **No alioth-ready kernel or flash package exists on this branch yet.**
+
+## Current target: HyperOS 4
+
+The target is Redmi K40 / alioth with a HyperOS 4 port and the verified Linux 6.18.32 source baseline. The user explicitly requested continuing source work without requiring boot.img, vendor_boot.img or dtbo.img. Those files are not prerequisites for driver porting or compilation. The MIUI-derived stage-0/1 memory map below remains historical offline evidence; it must not be assumed to be the HyperOS layout.
+
+Pinned reference `KirinNova/alioth-ack618` at `bf1fd2b56c59f3ce5f6f7c6e51f4d380eecbacd4` supplies useful AMS667XX01 and FT8756 candidates. The experimental directory documents corrections, provenance and remaining hardware limitations. The reference project's rolling ACK download does not replace this tree's fixed 6.18.32 baseline. Its ADSP/ramoops layout, board IDs and power wiring remain unverified for the target ROM.
 
 ## Verified reference build
 
