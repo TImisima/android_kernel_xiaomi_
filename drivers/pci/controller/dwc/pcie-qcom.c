@@ -45,6 +45,8 @@
 /* PARF registers */
 #define PARF_SYS_CTRL				0x00
 #define PARF_PM_CTRL				0x20
+#define PARF_PM_STTS				0x24
+#define PM_ENTER_L23				BIT(5)
 #define PARF_PCS_DEEMPH				0x34
 #define PARF_PCS_SWING				0x38
 #define PARF_PHY_CTRL				0x40
@@ -159,6 +161,7 @@
 #define BDF_TO_SID_BYPASS			BIT(0)
 
 /* ELBI_SYS_CTRL register fields */
+#define ELBI_PME_TURN_OFF			BIT(4)
 #define ELBI_SYS_CTRL_LT_ENABLE			BIT(0)
 
 /* AXI_MSTR_RESP_COMP_CTRL0 register fields */
@@ -294,6 +297,9 @@ struct qcom_pcie {
 	struct dentry *debugfs;
 	struct list_head ports;
 	bool suspended;
+	struct pci_bus *wifi_bus;
+	struct pci_ops *wifi_root_ops;
+	struct pci_ops *wifi_child_ops;
 	struct gpio_desc *wake_gpio;
 	int diag_wake_irq;
 	unsigned int diag_irq_count;
@@ -2082,6 +2088,228 @@ report:
 		 link, ctl, l1ctl, pmcsr);
 }
 
+/*
+ * Only the fixed, single-function Wi-Fi hierarchy may lose power.
+ * Guard both config buses while PERST is asserted and DBI is offline.
+ */
+static int psyche_cfg_read(struct pci_bus *bus, unsigned int devfn, int where,
+			   int size, u32 *val)
+{
+	*val = ~0U;
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static int psyche_cfg_write(struct pci_bus *bus, unsigned int devfn, int where,
+			    int size, u32 val)
+{
+	return PCIBIOS_DEVICE_NOT_FOUND;
+}
+
+static struct pci_ops psyche_offline_ops = {
+	.read = psyche_cfg_read,
+	.write = psyche_cfg_write,
+};
+
+/*
+ * DWC bottom mask/unmask bypass pci_bus ops. Keep their software mask
+ * updates, but defer the DBI writes until dw_pcie_msi_init() replays them.
+ * The chained parent IRQs are disabled before changing the ops.
+ */
+static void psyche_wifi_write_dbi(struct dw_pcie *pci, void __iomem *base,
+				  u32 reg, size_t size, u32 val)
+{
+	if (reg >= PCIE_MSI_INTR0_ENABLE &&
+	    reg < PCIE_MSI_INTR0_ENABLE + MAX_MSI_CTRLS * MSI_REG_CTRL_BLOCK_SIZE)
+		return;
+
+	dw_pcie_write(base + reg, size, val);
+}
+
+static const struct dw_pcie_ops psyche_wifi_quiet_ops = {
+	.link_up = qcom_pcie_link_up,
+	.start_link = qcom_pcie_start_link,
+	.write_dbi = psyche_wifi_write_dbi,
+};
+
+static void psyche_wifi_msi(struct dw_pcie_rp *pp, bool enable)
+{
+	unsigned int i;
+
+	for (i = 0; i < pp->num_vectors / MAX_MSI_IRQS_PER_CTRL; i++) {
+		if (pp->msi_irq[i] <= 0)
+			continue;
+		if (enable)
+			enable_irq(pp->msi_irq[i]);
+		else
+			disable_irq(pp->msi_irq[i]);
+	}
+}
+
+static void psyche_wifi_quiet(struct dw_pcie *pci, bool quiet)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&pci->pp.lock, flags);
+	pci->ops = quiet ? &psyche_wifi_quiet_ops : &dw_pcie_ops;
+	raw_spin_unlock_irqrestore(&pci->pp.lock, flags);
+}
+
+static void psyche_wifi_unblock(struct qcom_pcie *pcie)
+{
+	struct dw_pcie_rp *pp = &pcie->pci->pp;
+
+	pci_bus_set_ops(pp->bridge->bus, pcie->wifi_root_ops);
+	pci_bus_set_ops(pcie->wifi_bus, pcie->wifi_child_ops);
+	pcie->wifi_bus = NULL;
+	psyche_wifi_msi(pp, true);
+}
+
+static int psyche_wifi_restore(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct dw_pcie_rp *pp = &pci->pp;
+	ktime_t start = ktime_get();
+	int ret = -EIO, attempt;
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = qcom_pcie_host_init(pp);
+		if (!ret) {
+			psyche_wifi_quiet(pci, false);
+			ret = dw_pcie_setup_rc(pp);
+			if (!ret)
+				ret = dw_pcie_start_link(pci);
+			if (!ret)
+				ret = dw_pcie_wait_for_link(pci);
+			if (!ret)
+				break;
+
+			/* Leave DBI powered on the last training failure. */
+			if (attempt)
+				break;
+			psyche_wifi_quiet(pci, true);
+			qcom_pcie_host_deinit(pp);
+		}
+		dev_warn(pci->dev, "wifi_l2_resume init/training error=%d try=%d\n",
+			 ret, attempt + 1);
+	}
+
+	if (pci->ops == &psyche_wifi_quiet_ops) {
+		/* No live DBI. Do not reopen config access to an unpowered RC. */
+		dev_err(pci->dev, "wifi_l2_resume host unavailable: %d\n", ret);
+		return ret;
+	}
+
+	pcie->suspended = false;
+	psyche_wifi_unblock(pcie);
+
+	/* PCI noirq restore owns BARs, MSI and paired L1SS state. */
+	dev_info(pci->dev, "wifi_l2_resume link_up=%d ms=%lld ret=%d\n",
+		 dw_pcie_link_up(pci), ktime_ms_delta(ktime_get(), start), ret);
+	return ret;
+}
+
+#ifdef CONFIG_PM_SLEEP
+static bool psyche_wifi_ready(struct pci_dev *rp, struct pci_dev *ep)
+{
+	u16 pm, msi, link;
+	u32 id;
+
+	if (!rp || !ep || strcmp(pci_name(ep), "0000:01:00.0") ||
+	    ep->vendor != PCI_VENDOR_ID_QCOM || ep->device != 0x1101 ||
+	    !ep->dev.driver || strcmp(ep->dev.driver->name, "ath11k_pci") ||
+	    !list_is_singular(&ep->bus->devices) ||
+	    device_may_wakeup(&ep->dev) || !ep->pm_cap || !ep->msi_cap ||
+	    !ep->dev.power.is_noirq_suspended || !rp->dev.power.is_noirq_suspended ||
+	    !ep->state_saved || !rp->state_saved || ep->skip_bus_pm || rp->skip_bus_pm ||
+	    dev_pm_skip_resume(&ep->dev) || dev_pm_skip_resume(&rp->dev))
+		return false;
+
+	return !pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &link) &&
+	       (link & PCI_EXP_LNKSTA_DLLLA) && !(link & PCI_EXP_LNKSTA_LT) &&
+	       !pci_read_config_dword(ep, PCI_VENDOR_ID, &id) &&
+	       id == ((u32)ep->device << 16 | ep->vendor) &&
+	       !pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pm) &&
+	       (pm & (PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE)) == (__force u16)PCI_D3hot &&
+	       !pci_read_config_word(ep, ep->msi_cap + PCI_MSI_FLAGS, &msi) &&
+	       !(msi & PCI_MSI_FLAGS_ENABLE);
+}
+
+static int psyche_wifi_suspend(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct dw_pcie_rp *pp = &pci->pp;
+	struct pci_dev *rp, *ep;
+	u32 val, status;
+	int ret;
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    strcmp(dev_name(pci->dev), "1c00000.pcie") ||
+	    !of_machine_is_compatible("xiaomi,psyche"))
+		return 0;
+
+	if (!pci->elbi_base || pp->ecam_enabled || !pp->has_msi_ctrl ||
+	    IS_ENABLED(CONFIG_PCI_LOCKLESS_CONFIG) || pci->ops != &dw_pcie_ops) {
+		dev_info(pci->dev, "wifi_l2_suspend skip: unsupported RC configuration\n");
+		return 0;
+	}
+
+	rp = pci_get_slot(pp->bridge->bus, PCI_DEVFN(0, 0));
+	ep = rp && rp->subordinate ? pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0)) : NULL;
+	if (!psyche_wifi_ready(rp, ep) ||
+	    (readl(pcie->parf + PARF_PM_STTS) & PM_ENTER_L23) ||
+	    (readl(pci->elbi_base + ELBI_SYS_CTRL) & ELBI_PME_TURN_OFF)) {
+		dev_info(pci->dev, "wifi_l2_suspend skip: state/wake/MSI\n");
+		pci_dev_put(ep);
+		pci_dev_put(rp);
+		return 0;
+	}
+	pcie->wifi_bus = ep->bus;
+	pci_dev_put(ep);
+	pci_dev_put(rp);
+
+	psyche_wifi_msi(pp, false);
+	pcie->wifi_child_ops = pci_bus_set_ops(pcie->wifi_bus, &psyche_offline_ops);
+	pcie->wifi_root_ops = pci_bus_set_ops(pp->bridge->bus, &psyche_offline_ops);
+	psyche_wifi_quiet(pci, true);
+
+	/* Kona ELBI PME_Turn_Off and PARF PM_Enter_L23 acknowledgment. */
+	val = readl(pci->elbi_base + ELBI_SYS_CTRL);
+	writel(val | ELBI_PME_TURN_OFF, pci->elbi_base + ELBI_SYS_CTRL);
+	ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, status,
+				 status & PM_ENTER_L23, 10000, 100000);
+	if (ret || status == ~0U) {
+		dev_warn(pci->dev, "wifi_l2_suspend timeout status=%#x\n", status);
+		writel(val, pci->elbi_base + ELBI_SYS_CTRL);
+		/* A late acknowledgment can strand the link. Recover locally. */
+		if (!dw_pcie_link_up(pci)) {
+			qcom_pcie_host_deinit(pp);
+			pcie->suspended = true;
+			ret = psyche_wifi_restore(pcie);
+			if (ret)
+				return ret;
+		} else {
+			psyche_wifi_quiet(pci, false);
+			dw_pcie_msi_init(pp);
+			psyche_wifi_unblock(pcie);
+		}
+		if (!pcie->suspended)
+			qcom_pcie_icc_opp_update(pcie);
+		return -EBUSY;
+	}
+
+	qcom_pcie_host_deinit(pp);
+	pcie->suspended = true;
+	dev_info(pci->dev, "wifi_l2_suspend ok status=%#x\n", status);
+	return 0;
+}
+
+#else
+static int psyche_wifi_suspend(struct qcom_pcie *pcie)
+{
+	return 0;
+}
+#endif
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2090,6 +2318,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	/* A previous failed host init must not lead to an unclocked DBI read. */
+	if (pcie->wifi_bus)
+		return -EIO;
 
 	if (pcie->wake_gpio && gpiod_get_raw_value(pcie->wake_gpio) == 0) {
 		dev_info(dev, "PCIe WAKE# asserted low during suspend_noirq, aborting\n");
@@ -2130,6 +2362,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		pcie->suspended = true;
 	}
 	psyche_pcie_wake_diag(pcie, false);
+	if (!pcie->suspended) {
+		ret = psyche_wifi_suspend(pcie);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * Only disable CPU-PCIe interconnect path if the suspend is non-S2RAM.
@@ -2167,7 +2404,11 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		}
 	}
 
-	if (pcie->suspended) {
+	if (pcie->wifi_bus) {
+		ret = psyche_wifi_restore(pcie);
+		if (ret)
+			return ret;
+	} else if (pcie->suspended) {
 		ret = qcom_pcie_host_init(&pcie->pci->pp);
 		if (ret)
 			return ret;

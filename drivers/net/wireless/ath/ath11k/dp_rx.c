@@ -8,6 +8,7 @@
 #include <linux/kernel.h>
 #include <linux/skbuff.h>
 #include <crypto/hash.h>
+#include <linux/of.h>
 #include <linux/if_ether.h>
 #include "core.h"
 #include "debug.h"
@@ -310,13 +311,23 @@ static u8 *ath11k_dp_rxdesc_mpdu_start_addr2(struct ath11k_base *ab,
 static void ath11k_dp_service_mon_ring(struct timer_list *t)
 {
 	struct ath11k_base *ab = timer_container_of(ab, t, mon_reap_timer);
-	int i;
+	unsigned int interval = ATH11K_MON_TIMER_INTERVAL;
+	int i, reaped = 0;
 
 	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++)
-		ath11k_dp_rx_process_mon_rings(ab, i, NULL, DP_MON_SERVICE_BUDGET);
+		reaped += ath11k_dp_rx_process_mon_rings(ab, i, NULL,
+							 DP_MON_SERVICE_BUDGET);
+
+	if (!reaped && ab->hw_rev == ATH11K_HW_QCA6390_HW20 &&
+	    of_machine_is_compatible("xiaomi,psyche")) {
+		struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
+
+		if (!ar || !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags))
+			interval = 50;
+	}
 
 	mod_timer(&ab->mon_reap_timer, jiffies +
-		  msecs_to_jiffies(ATH11K_MON_TIMER_INTERVAL));
+		  msecs_to_jiffies(interval));
 }
 
 static int ath11k_dp_purge_mon_ring(struct ath11k_base *ab)

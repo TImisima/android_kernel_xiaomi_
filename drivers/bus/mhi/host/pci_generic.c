@@ -1580,15 +1580,18 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 		pdev->dev.dma_coherent = true;
 		/*
-		 * Keep L1 substates (L1.1/L1.2) and CLKPM disabled for SDX55M link
-		 * stability, while enabling standard PCIe ASPM L0s/L1 (matching
-		 * QCA6390) so the Gen3 x2 link can enter low-power L1 when idle.
+		 * Match stock psyche PCIe2 policy (qcom,no-l0s-supported,
+		 * LNKCAP.CLKPM=0, L1SS_CAP=0x461f, LTR_EN=1): disable L0s and
+		 * CLKPM while enabling L1 + L1.1/L1.2 (ASPM and PCI-PM) so the
+		 * Gen3 x2 link can enter L1.2 and deassert CLKREQ# when idle.
 		 */
-		pci_disable_link_state(pdev, PCIE_LINK_STATE_L1_1 |
-					     PCIE_LINK_STATE_L1_2 |
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
 					     PCIE_LINK_STATE_CLKPM);
-		pci_enable_link_state(pdev, PCIE_LINK_STATE_L0S |
-					    PCIE_LINK_STATE_L1);
+		pci_enable_link_state(pdev, PCIE_LINK_STATE_L1 |
+					    PCIE_LINK_STATE_L1_1 |
+					    PCIE_LINK_STATE_L1_2 |
+					    PCIE_LINK_STATE_L1_1_PCIPM |
+					    PCIE_LINK_STATE_L1_2_PCIPM);
 		pcie_capability_set_word(pdev, PCI_EXP_DEVCTL,
 			PCI_EXP_DEVCTL_NOSNOOP_EN | PCI_EXP_DEVCTL_RELAX_EN);
 		dma_data_width = 30;

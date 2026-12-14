@@ -890,10 +890,29 @@ static int ath11k_pci_start(struct ath11k_base *ab)
 	/* TODO: for now don't restore ASPM in case of single MSI
 	 * vector as MHI register reading in M2 causes system hang.
 	 */
-	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags))
+	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags)) {
 		ath11k_pci_aspm_restore(ab_pci);
-	else
+		if (of_machine_is_compatible("xiaomi,psyche") &&
+		    ab->hw_rev == ATH11K_HW_QCA6390_HW20) {
+			int ret;
+
+			ret = pci_disable_link_state(ab_pci->pdev,
+						     PCIE_LINK_STATE_L0S |
+						     PCIE_LINK_STATE_CLKPM);
+			if (ret)
+				ath11k_warn(ab, "psyche: failed to disable L0s/CLKPM: %d\n", ret);
+			ret = pci_enable_link_state(ab_pci->pdev,
+						    PCIE_LINK_STATE_L1 |
+						    PCIE_LINK_STATE_L1_1 |
+						    PCIE_LINK_STATE_L1_2 |
+						    PCIE_LINK_STATE_L1_1_PCIPM |
+						    PCIE_LINK_STATE_L1_2_PCIPM);
+			if (ret)
+				ath11k_warn(ab, "psyche: failed to enable L1SS: %d\n", ret);
+		}
+	} else {
 		ath11k_info(ab, "leaving PCI ASPM disabled to avoid MHI M2 problems\n");
+	}
 
 	ath11k_pcic_start(ab);
 
